@@ -73,7 +73,7 @@ get_design_matrix <- function(x, y, first_day_index,
                               remove_na_rows) {
 
   if (length(x) != length(y) || length(y) < max_lag + ars) {
-    stop("x and y must have equal lengths and enough observations for the lags.")              ## nolint
+    stop("x and y must have equal lengths and enough observations for the lags.")                                                               ## nolint
   }
 
   ## lags vary from 0 to ars + (max_lag - 1), so the first y we can predict is
@@ -85,15 +85,13 @@ get_design_matrix <- function(x, y, first_day_index,
   ncol_x <- (max_lag + ars) * (m + 1)
   i_x <- sapply(seq_len(nrow), function(q) rep(q, (max_lag + ars)))
   j_x <- sapply(seq_len(nrow), function(q) {
-    qstar <- (((q - 1) + (max_lag + ars) + (first_day_index - 1) - 1) %% (m + 1)) + 1           ## nolint
+    qstar <- (((q - 1) + (max_lag + ars) + (first_day_index - 1) - 1) %% (m + 1)) + 1                                                           ## nolint
     seq(from = ((((max_lag + ars) * (qstar - 1))) %% ncol_x) + 1,
         to = ((((max_lag + ars) * (qstar)) - 1) %% ncol_x) + 1,
         by = 1)
   })
   x_x <- sapply(seq_len(nrow), function(q) {
-    # qstar <- (((q - 1) + (max_lag + ars) + (first_day_index - 1) - 1) %% (m + 1)) + 1           ## nolint
-    # max_lag_i <- dvec[qstar] + ars    ## nolint
-    c(rev(x[q:(q + (max_lag + ars) - 1)])) # [seq_len(max_lag_i)], rep(0, (max_lag + ars) - max_lag_i))    ## nolint
+    c(rev(x[q:(q + (max_lag + ars) - 1)]))
   })
 
   ## then, if ars > 0, build additional y columns and append them
@@ -156,7 +154,7 @@ get_design_matrix <- function(x, y, first_day_index,
 #' differences should be penalized along the lag axis. 1, 2 correspond to the
 #' first and second differences, respectively
 #'
-#' @returns a list of d_h and d_v - the day-wise and lag-wise regularization matrices     ## nolint
+#' @returns d_h and d_v - the day-wise and lag-wise regularization matrices
 get_regularization_mats <- function(m, max_lag, ars, d_v_diff) {
 
   ## build d_h
@@ -247,10 +245,11 @@ get_regularization_mats <- function(m, max_lag, ars, d_v_diff) {
 #' where Z is a design matrix composed of x (and potentially y) values
 perform_fit <- function(m, max_lag, ars, w_h, w_v,
                         x, y, first_day_index, dvec,
-                        remove_na_rows) {
+                        remove_na_rows, d_v_diff) {
 
   ## get regularization matrices
-  regmats <- get_regularization_mats(m, max_lag, ars)
+  regmats <- get_regularization_mats(m = m, max_lag = max_lag,
+                                     ars = ars, d_v_diff = d_v_diff)
   d_h <- regmats$d_h
   d_v <- regmats$d_v
 
@@ -270,7 +269,7 @@ perform_fit <- function(m, max_lag, ars, w_h, w_v,
   ## fit all non-zeroed B(s, t) indices
   keep <- seq_len(ncol(design_mat))
   if (!is.null(dvec)) {
-    keep <- c(unlist(Map(function(i, d) (i - 1) * (max_lag + ars) + seq_len(d + ars), ## nolint
+    keep <- c(unlist(Map(function(i, d) (i - 1) * (max_lag + ars) + seq_len(d + ars),                                                           ## nolint
                          seq_along(dvec), dvec)),
               (m + 1) * (max_lag + ars) + seq_len(ars))
   }
@@ -435,6 +434,12 @@ calculate_predictive_r2 <- function(bvec, x, y,
 get_conv_mtx <- function(arcfs, m, max_lag) {
   ars <- length(arcfs)
 
+  if (ars <= 0) return(sparseMatrix(
+    i = seq_len(max_lag * (m + 1)),
+    j = seq_len(max_lag * (m + 1)),
+    x = rep(1, (max_lag * (m + 1)))
+  ))
+
   max_elements <- (max_lag * (m + 1)) + (max_lag * (m + 1) * ars)
   row_idx <- integer(max_elements)
   col_idx <- integer(max_elements)
@@ -533,7 +538,7 @@ get_beta_from_b_safely <- function(bvec, m, max_lag, ars, dvec) {
     dec <- deconvolve_b_to_beta(bvec = bvec,
                                 m = m, max_lag = max_lag,
                                 ars = ars)
-    if (!is_stationary(dec$pred_phi)) stop("Nonstationary phi found by get_beta_from_b_safely().")                                    ## nolint
+    if (!is_stationary(dec$pred_phi)) stop("Nonstationary phi found by get_beta_from_b_safely().")                                              ## nolint
     betavec <- dec$pred_beta
 
     ## re-enforce sparsity as required by dvec to get rid of any
@@ -592,17 +597,15 @@ get_beta_from_b_safely <- function(bvec, m, max_lag, ars, dvec) {
 #' we simply choose the pair of hyperparameters that correspond to the absolute
 #' best validation error
 #'
-#' @returns the optimal values of log(w_h) and log(w_v)
-
-#' FIXME: finish making this completely observable post-mortem and update the
-#' return portion of the function documentation to reflect this
-
+#' @returns the optimal values of log(w_h) and log(w_v) along with information
+#' about the search space and selection rules applied
 optimize_hyperparameters <- function(m, max_lag, ars,
                                      n_grid, n_gp, w_h_range, w_v_range,
                                      x, y, dvec, datasplit,
                                      verbose, n_cores,
                                      k_folds_for_cv, d_v_diff,
-                                     large_hp_pseudoprior) {
+                                     large_hp_pseudoprior,
+                                     remove_na_rows) {
 
   ## assign a default dvec if none was provided
   if (is.null(dvec)) {
@@ -624,26 +627,26 @@ optimize_hyperparameters <- function(m, max_lag, ars,
   )
 
   ## precompute all training/validation data pairs
-  default_val_starts <- floor(seq(from = 1 - datasplit[2], to = 0, by = -datasplit[2]) * nrow(design_mat_full)) ## nolint
-  val_length_d <- floor(datasplit[2] * nrow(design_mat_full))
-  train_length_d <- nrow(design_mat_full) - val_length_d
+  default_val_starts <- floor(seq(from = 1 - datasplit[2], to = 0, by = -datasplit[2]) * nrow(design_mat_full$design_matrix))                   ## nolint
+  val_length_d <- floor(datasplit[2] * nrow(design_mat_full$design_matrix))
+  train_length_d <- nrow(design_mat_full$design_matrix) - val_length_d
   train_val_splits <- lapply(
     seq_len(k_folds_for_cv),
     function(fold_index) {
       if (fold_index <= length(default_val_starts)) {
         val_start <- default_val_starts[fold_index]
       } else {
-        val_start <- floor(runif(1, min = 0, max = 1) * nrow(design_mat_full))
+        val_start <- floor(runif(1, min = 0, max = 1) * nrow(design_mat_full$design_matrix))                                                    ## nolint
       }
       val_end <- val_start + val_length_d - 1
-      val_indexes <- ((seq(from = val_start, to = val_end, by = 1) - 1) %% nrow(design_mat_full)) + 1         ## nolint
+      val_indexes <- ((seq(from = val_start, to = val_end, by = 1) - 1) %% nrow(design_mat_full$design_matrix)) + 1                             ## nolint
 
       train_start <- val_end + 1
       train_end <- train_start + train_length_d - 1
-      train_indexes <- ((seq(from = train_start, to = train_end, by = 1) - 1) %% nrow(design_mat_full)) + 1   ## nolint
+      train_indexes <- ((seq(from = train_start, to = train_end, by = 1) - 1) %% nrow(design_mat_full$design_matrix)) + 1                       ## nolint
 
       list(
-        train_mat = design_mat_full$design_matrix[train_indexes, , drop = FALSE],                             ## nolint
+        train_mat = design_mat_full$design_matrix[train_indexes, , drop = FALSE],                                                               ## nolint
         train_y = design_mat_full$y_trunc[train_indexes],
         val_mat = design_mat_full$design_matrix[val_indexes, , drop = FALSE],
         val_y_trunc = design_mat_full$y_trunc[val_indexes],
@@ -688,7 +691,7 @@ optimize_hyperparameters <- function(m, max_lag, ars,
   score_hp <- function(w_h, w_v) {
     tryCatch({
       ## evaluate this hyperparameter pair across all folds
-      fold_r2s <- vapply(train_val_splits, function(fold) {
+      fold_r2s <- sapply(train_val_splits, function(fold) {
 
         ## Combine pre-computed matrices for this specific fold
         lhs <- fold$xtx + exp(w_h) * h_penalty + exp(w_v) * v_penalty
@@ -708,7 +711,7 @@ optimize_hyperparameters <- function(m, max_lag, ars,
         r2 <- 1 - sum((pred_y - fold$val_y_trunc)^2) / fold$val_tss
 
         r2
-      }, FUN.VALUE = numeric(1))
+      })
 
       ## filter all fits to only include the ones that didn't fail
       valid_r2s <- fold_r2s[is.finite(fold_r2s)]
@@ -727,15 +730,18 @@ optimize_hyperparameters <- function(m, max_lag, ars,
       )
     }, error = function(e) {
       warning(paste0("score_hp failed with w_h/w_v = ", w_h, "/", w_v, "\n"))
-      NA_real_
+      list(
+        r2 = NA_real_,
+        se = NA_real_
+      )
     })
   }
 
   ############################## GRID SEARCH ##################################
 
   ## define a grid to search over
-  grid_w_h <- seq(from = w_h_range[1], to = w_h_range[2], length.out = n_grid)              ## nolint
-  grid_w_v <- seq(from = w_v_range[1], to = w_v_range[2], length.out = n_grid)              ## nolint
+  grid_w_h <- seq(from = w_h_range[1], to = w_h_range[2], length.out = n_grid)                                                                  ## nolint
+  grid_w_v <- seq(from = w_v_range[1], to = w_v_range[2], length.out = n_grid)                                                                  ## nolint
   grid_cells <- expand.grid(grid_w_h, grid_w_v)
   names(grid_cells) <- c("w_h", "w_v")
 
@@ -744,7 +750,7 @@ optimize_hyperparameters <- function(m, max_lag, ars,
     res <- score_hp(grid_cells$w_h[i], grid_cells$w_v[i])
     if (verbose) {
       cat("grid search iteration", i, "out of", nrow(grid_cells),
-          "complete; R2 is", res["r2"], "(SE:", res["se"], ")\n",
+          "complete; R2 is", res[["r2"]], "(SE:", res[["se"]], ")\n",
           "w_h is ", grid_cells$w_h[i], ", and w_v is ", grid_cells$w_v[i],
           "\n")
     }
@@ -752,8 +758,8 @@ optimize_hyperparameters <- function(m, max_lag, ars,
   }, n_cores)
 
   ## extract means and SEs from grid fits
-  grid_r2s <- vapply(grid_scores_list, function(x) x["r2"], numeric(1))
-  grid_ses <- vapply(grid_scores_list, function(x) x["se"], numeric(1))
+  grid_r2s <- vapply(grid_scores_list, function(x) x[["r2"]], numeric(1))
+  grid_ses <- vapply(grid_scores_list, function(x) x[["se"]], numeric(1))
 
   if (!any(is.finite(grid_r2s))) {
     stop("All hyperparameter evaluations failed.")
@@ -862,8 +868,8 @@ optimize_hyperparameters <- function(m, max_lag, ars,
     ## w_h and w_v within the in-tolerance candidate pairs)
     range_h <- diff(range(w_h_pool))
     range_v <- diff(range(w_v_pool))
-    scaled_w_h <- if (range_h > 0) (w_h_pool - min(w_h_pool)) / range_h else rep(0, length(w_h_pool)) ## nolint
-    scaled_w_v <- if (range_v > 0) (w_v_pool - min(w_v_pool)) / range_v else rep(0, length(w_v_pool)) ## nolint
+    scaled_w_h <- if (range_h > 0) (w_h_pool - min(w_h_pool)) / range_h else rep(0, length(w_h_pool))                                           ## nolint
+    scaled_w_v <- if (range_v > 0) (w_v_pool - min(w_v_pool)) / range_v else rep(0, length(w_v_pool))                                           ## nolint
 
     ## calculate a weighted euclidean distance from the origin of the
     ## candidate pool to serve as a measure of combined hyperparameter
@@ -899,7 +905,7 @@ optimize_hyperparameters <- function(m, max_lag, ars,
 
   list(
     hyperparameters = list(w_h = best_w_h, w_v = best_w_v),
-    search_dataframe = rbind(grid_cells, grid_r2s, grid_ses),
+    search_dataframe = cbind(grid_cells, grid_r2s, grid_ses),
     train_val_split_indexes = lapply(
       train_val_splits,
       function(fold) {
@@ -963,7 +969,9 @@ optimize_hyperparameters <- function(m, max_lag, ars,
 #' printed during optimization routine
 #' @param n_cores is the number of cores available for parallelising this opt.
 #'
-#' @return FIXME: fill this out
+#' @return the final delta vector derived by applying the optimal q to a beta
+#' surface estimated using the entirety of x and y, as well as information
+#' about the search, search space, and optimum selection process
 optimize_dvec <- function(
   w_h, w_v, m, max_lag, ars, x, y,
   q_sel_method, q_range, nq1, nq2,
@@ -990,36 +998,36 @@ optimize_dvec <- function(
     k_folds_for_cv <- 1
     train_val_splits <- list(
       list(
-        x_train = design_mat_full$design_matrix,
-        y_train = design_mat_full$y_trunc,
-        x_val = design_mat_full$design_matrix,
-        y_val = design_mat_full$y_trunc,
+        train_mat = design_mat_full$design_matrix,
+        train_y = design_mat_full$y_trunc,
+        val_mat = design_mat_full$design_matrix,
+        val_y_trunc = design_mat_full$y_trunc,
         train_indices = seq_len(nrow(design_mat_full$design_matrix)),
         val_indices = seq_len(nrow(design_mat_full$design_matrix))
       )
     )
   } else {
     ## precompute all training/validation data pairs
-    default_val_starts <- floor(seq(from = 1 - datasplit[2], to = 0, by = -datasplit[2]) * nrow(design_mat_full)) ## nolint
-    val_length_d <- floor(datasplit[2] * nrow(design_mat_full))
-    train_length_d <- nrow(design_mat_full) - val_length_d
+    default_val_starts <- floor(seq(from = 1 - datasplit[2], to = 0, by = -datasplit[2]) * nrow(design_mat_full$design_matrix))                 ## nolint
+    val_length_d <- floor(datasplit[2] * nrow(design_mat_full$design_matrix))
+    train_length_d <- nrow(design_mat_full$design_matrix) - val_length_d
     train_val_splits <- lapply(
       seq_len(k_folds_for_cv),
       function(fold_index) {
         if (fold_index <= length(default_val_starts)) {
           val_start <- default_val_starts[fold_index]
         } else {
-          val_start <- floor(runif(1, min = 0, max = 1) * nrow(design_mat_full))
+          val_start <- floor(runif(1, min = 0, max = 1) * nrow(design_mat_full$design_matrix))                                                  ## nolint
         }
         val_end <- val_start + val_length_d - 1
-        val_indexes <- ((seq(from = val_start, to = val_end, by = 1) - 1) %% nrow(design_mat_full)) + 1         ## nolint
+        val_indexes <- ((seq(from = val_start, to = val_end, by = 1) - 1) %% nrow(design_mat_full$design_matrix)) + 1                           ## nolint
 
         train_start <- val_end + 1
         train_end <- train_start + train_length_d - 1
-        train_indexes <- ((seq(from = train_start, to = train_end, by = 1) - 1) %% nrow(design_mat_full)) + 1   ## nolint
+        train_indexes <- ((seq(from = train_start, to = train_end, by = 1) - 1) %% nrow(design_mat_full$design_matrix)) + 1                     ## nolint
 
         list(
-          train_mat = design_mat_full$design_matrix[train_indexes, , drop = FALSE],                             ## nolint
+          train_mat = design_mat_full$design_matrix[train_indexes, , drop = FALSE],                                                             ## nolint
           train_y = design_mat_full$y_trunc[train_indexes],
           val_mat = design_mat_full$design_matrix[val_indexes, , drop = FALSE],
           val_y_trunc = design_mat_full$y_trunc[val_indexes],
@@ -1053,17 +1061,62 @@ optimize_dvec <- function(
   ## helper function that takes a set of B(s, t) parameters and calculates their
   ## group measures in accordance with grp_norm_calc_method
   calculate_group_measures <- function(beta_vec) {
-    stop("not implemented yet") ## FIXME:
+    if (grp_norm_calc_method == 1) {
+      grp_norms <- as.numeric(unlist(sapply(seq_len(m + 1), function(t_index) {
+        beta_t <- beta_vec[
+          (((t_index - 1) * max_lag) + 1):(max_lag * t_index)
+        ]
+        rev(cumsum(rev(beta_t ** 2)))
+      })))
+
+      grp_norms
+    } else if (grp_norm_calc_method == 2) {
+      ## FIXME: finish designing and justifying this. built it pretty
+      ## heuristically but I like how it looks on grid 5017 at the very least
+      beta_mat <- matrix(beta_vec, ncol = max_lag, byrow = TRUE)
+      pos_t_slice_totals <- rowSums(beta_mat * (beta_mat > 0))
+
+      min_denominator <- quantile(pos_t_slice_totals, 0.1)
+
+      grp_norms <- as.numeric(unlist(sapply(seq_len(m + 1), function(t_index) {
+        beta_t <- beta_mat[t_index, ]
+        pos_totals_t <- rev(cumsum(rev(beta_t * (beta_t > 0))))
+
+        ## if all tail values are 0, return 0 before dividing by min_denom
+        if (pos_totals_t == 0) return(0)
+
+        denom <- max(pos_t_slice_totals[t_index], min_denominator)
+        pos_fractions_t <- pos_totals_t / denom
+
+        neg_num_frac_t <- rev(cumsum(rev(beta_t < 0))) / rev(seq_len(max_lag))
+        neg_weight_frac_t <- rev(cumsum(rev(abs(beta_t * (beta_t < 0)))) / cumsum(rev(abs(beta_t))))                                            ## nolint
+        neg_penalty_t <- (neg_num_frac_t + neg_weight_frac_t) / 2
+
+        pos_fractions_t * (1 - neg_penalty_t)
+      })))
+
+      grp_norms
+    } else {
+      stop(paste0("Invalid grp_norm_calc_method (",
+                  grp_norm_calc_method,
+                  ") provided to calculate_group_measures"))
+    }
   }
 
   ## helper that takes in a set of group measures and a q in (0, 1) and returns
-  ## a delta vector by calculating either
-  ## 1. which (s, t) coordinates have group measures below q (for fractional
-  ## group measures as calculated using method 2)
-  ## 2. which (s, t) coordinates have group measures below the qth quantile of
-  ## all group measures (for non-fractional group measures as in method 1)
+  ## a delta vector by calculating which (s, t) coordinates have group measures
+  ## below the qth quantile of all group measures
   calculate_dvec_from_q <- function(group_measures, q_) {
-    stop("not implemented yet") ## FIXME:
+    flat_sparsity_mask <- group_measures < quantile(group_measures, q_)
+    as.numeric(sapply(seq_len(m + 1), function(t_index) {
+      mask_t <- flat_sparsity_mask[
+        (((t_index - 1) * max_lag) + 1) : (t_index * max_lag)
+      ]
+
+      first_zero_t <- which(mask_t)[1]
+
+      if (!is.na(first_zero_t)) first_zero_t - 1 else max_lag
+    }))
   }
 
   ## for each fold, precompute an initial estimate of B(s, t) using the in-fold
@@ -1086,6 +1139,8 @@ optimize_dvec <- function(
 
     fold$init_beta_est <- fit
     fold$init_gp_norms <- calculate_group_measures(fit)
+
+    fold
   })
 
   ## helper function for testing a candidate q value across all available
@@ -1105,7 +1160,8 @@ optimize_dvec <- function(
 
         ## calculate the number of non-zero parameters that the constructed
         ## delta vector permits
-        n_params <- sum(dvec_)    ## TODO: check that this is correct
+        ## FIXME: see if there is a better way to quantify the DoF of this fit
+        n_params <- sum(dvec_)
 
         ## calculate sparsity mask
         keep_coef <- c(
@@ -1143,10 +1199,10 @@ optimize_dvec <- function(
         r2 <- 1 - sum((pred_y - fold$val_y_trunc)^2) / fold$val_tss
 
         list(r2 = r2, n_params = n_params)
-      }, FUN.VALUE = numeric(1))
+      })
 
-      fold_r2s <- vapply(fold_fits, function(x) x["r2"])
-      fold_n_params <- vapply(fold_fits, function(x) x["n_params"])
+      fold_r2s <- vapply(fold_fits, function(x) x[["r2"]], numeric(1))
+      fold_n_params <- vapply(fold_fits, function(x) x[["n_params"]], numeric(1))                                                               ## nolint
 
       ## filter all fits to only include the ones that didn't fail
       valid_r2s <- fold_r2s[is.finite(fold_r2s)]
@@ -1170,11 +1226,15 @@ optimize_dvec <- function(
       )
     }, error = function(e) {
       warning(paste0("score_q failed with q = ", q_, "\n"))
-      NA_real_
+      list(
+        np = NA_real_,
+        r2 = NA_real_,
+        se = NA_real_
+      )
     })
   }
 
-  ## helper to find the elbow point in a plot of y(x) with optional y smoothing
+  ## helper to find the elbow point in a plot of p(e) with optional e smoothing
   get_elbow_index <- function(p, e, smooth_e) {
     df <- data.frame(orig_idx = seq_along(p), x = p, y = e)
     df <- df[is.finite(df$x) & is.finite(df$y), ]
@@ -1184,10 +1244,10 @@ optimize_dvec <- function(
     ## if indicated, smooth the y curve using LOESS
     if (smooth_e) {
       df$y_smooth <- predict(
-        loess(y ~ x, data = df, span = 0.1, degree = 1)    ## FIXME: think more carfully about these harcoded params   ## nolint
+        loess(y ~ x, data = df, span = 0.1, degree = 1)    ## FIXME: think more carfully about these harcoded params                            ## nolint
       )
     } else {
-      df$y_smooth <- e
+      df$y_smooth <- df$y
     }
 
     ## find the elbow point in the plot of smooth y as a function of x
@@ -1208,13 +1268,9 @@ optimize_dvec <- function(
 
       total_rss[i] <- rss_left + rss_right
     }
-    best_sorted_idx <- which.min(total_rss)
 
-    ## return all values needed to reconstruct this optimization post-mortem
-    list(
-      best_index = best_sorted_idx,
-      elbow_df = df
-    )
+    best_sorted_idx <- which.min(total_rss)
+    df$orig_idx[best_sorted_idx]
   }
 
   ## helper function that takes in a set of validation errors, standard
@@ -1227,20 +1283,31 @@ optimize_dvec <- function(
       ## monotonicity. if we are using a k-folds structure (i.e. datasplit is
       ## not NULL), then we should smooth our validation error curve
       best_q_index <- get_elbow_index(
-        x = np,   ## FIXME: consider using q for this instead of np as the q values are unique  ## nolint
-        y = ve,
-        smooth_y = !is.null(datasplit)
+        p = np,   ## FIXME: consider using q for this instead of np as the q values are unique                                                  ## nolint
+        e = ve,
+        smooth_e = !is.null(datasplit)
       )
       qs[best_q_index]
     } else if (q_sel_method == "standard_err") {
       ## we want to use the sparsest model (the model with the highest q) that
       ## acheived validation error within 1 standard error of our best observed
       ## validation error
+
+      fits_to_consider <- is.finite(ve) & is.finite(se)
+      qs <- qs[fits_to_consider]
+      np <- np[fits_to_consider]
+      ve <- ve[fits_to_consider]
+      se <- se[fits_to_consider]
+
       best_ve_idx <- which.max(ve)
       best_ve <- ve[best_ve_idx]
       best_se <- se[best_ve_idx]
 
       min_acceptable_ve <- best_ve - best_se
+
+      ## as with hyperparameter selection, if standard errors are not available
+      ## for the best fit, just allow up to a 0.01 reduction in R2
+      if (!is.finite(best_se)) best_se <- 0.01
 
       candidate_qs <- qs[ve >= min_acceptable_ve]
 
@@ -1259,17 +1326,17 @@ optimize_dvec <- function(
     res <- score_q(round_1_qs[i])
     if (verbose) {
       cat("q search round 1, iteration", i, "out of", nq1,
-          "complete; R2 is", res["r2"], "(SE:", res["se"], ")\n",
-          "q is", round_1_qs[i], "which corresponds to", res["np"],
+          "complete; R2 is", res[["r2"]], "(SE:", res[["se"]], ")\n",
+          "q is", round_1_qs[i], "which corresponds to", res[["np"]],
           "nonzero parameters, total.", "\n")
     }
     res
   }, n_cores)
 
   ## extract val errors, standard errors, and parameter counts from fits
-  round_1_r2s <- vapply(round_1_scores, function(x) x["r2"], numeric(1))
-  round_1_ses <- vapply(round_1_scores, function(x) x["se"], numeric(1))
-  round_1_nps <- vapply(round_1_scores, function(x) x["np"], numeric(1))
+  round_1_r2s <- vapply(round_1_scores, function(x) x[["r2"]], numeric(1))
+  round_1_ses <- vapply(round_1_scores, function(x) x[["se"]], numeric(1))
+  round_1_nps <- vapply(round_1_scores, function(x) x[["np"]], numeric(1))
 
   ## find the best q in round 1
   best_q_1 <- select_best_q(
@@ -1283,16 +1350,16 @@ optimize_dvec <- function(
   ## neighborhood centered around the best q from the first round
   if (nq2 > 0) {
     round_2_qs <- seq(
-      from = best_q_1 * (1.5 ** -1),
+      from = max(best_q_1 * (1.5 ** -1), q_range[1]),
       to = min(best_q_1 * 1.5, q_range[2]),
       length.out = nq2
     )
     round_2_scores <- parallel_lapply(seq_along(round_2_qs), function(i) {
       res <- score_q(round_2_qs[i])
       if (verbose) {
-        cat("q search round 2, iteration", i, "out of", nq1,
-            "complete; R2 is", res["r2"], "(SE:", res["se"], ")\n",
-            "q is", round_1_qs[i], "which corresponds to", res["np"],
+        cat("q search round 2, iteration", i, "out of", nq2,
+            "complete; R2 is", res[["r2"]], "(SE:", res[["se"]], ")\n",
+            "q is", round_2_qs[i], "which corresponds to", res[["np"]],
             "nonzero parameters, total.", "\n")
       }
       res
@@ -1326,7 +1393,8 @@ optimize_dvec <- function(
     m = m, max_lag = max_lag, ars = ars,
     w_h = w_h, w_v = w_v,
     x = x, y = y, first_day_index = 1,
-    dvec = NULL, remove_na_rows = remove_na_rows
+    dvec = NULL, remove_na_rows = remove_na_rows,
+    d_v_diff = d_v_diff
   )
   if (ars > 0) {
     full_beta <- get_beta_from_b_safely(
@@ -1370,19 +1438,16 @@ optimize_dvec <- function(
 ## AR error correction until residuals are sufficiently whitened, then returns
 ## the B(s, t) parameters estimated by the first model with sufficiently white
 ## residuals
-#' TODO: document this fully
+#' TODO: document this
 hflmds <- function(x, y, center = FALSE, verbose = TRUE,
-                   ar_lim_stat = 0.05, ar_lim_practical = 0.15, max_ar_to_check = 10,                               ## nolint
+                   ar_lim_stat = 0.05, ar_lim_practical = 0.15, max_ar_to_check = 10,                                                           ## nolint
                    mode = "inferential",
-                   n_cores = as.integer(Sys.getenv("SLURM_CPUS_PER_TASK", "1")),                                    ## nolint
-                   n_grid = 13, n_gp = 25, w_h_range = c(-20, 30), w_v_range = c(-20, 30),                          ## nolint
-                   hp_datasplit = c(0.75, 0.25), d_v_diff = 1,
-                   nq1 = 100, nq2 = 100, max_q = 1,
-                   dvec_datasplit = c(0.75, 0.25), dvec_selection_method = "elbow") {                               ## nolint
-
-  ## set global variables
-  m <- 364
-  max_lag <- 150
+                   n_cores = as.integer(Sys.getenv("SLURM_CPUS_PER_TASK", "1")),                                                                ## nolint
+                   n_grid = 13, n_gp = 25, w_h_range = c(-20, 30), w_v_range = c(-20, 30),                                                      ## nolint
+                   hp_datasplit = c(0.75, 0.25), d_v_diff = 1, k_folds_hp = 1, use_hp_prior = FALSE,                                            ## nolint
+                   nq1 = 100, nq2 = 100, q_range = c(0, 1), k_folds_dvec = 1, grp_norm_method = 1,                                              ## nolint
+                   dvec_datasplit = NULL, dvec_selection_method = "elbow",                                                                      ## nolint
+                   m = 364, max_lag = 150, remove_na_rows = TRUE) {
 
   ## perform both a statistical and practical test on PACF of residuals
   ## (up to lag log_10(n)); return TRUE if either test passes
@@ -1394,8 +1459,8 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
 
     ## Run ACF and PACF
     ## Note: acf() includes lag 0 (which is always 1), so we drop it with [-1]
-    acf_vals <- as.numeric(acf(residuals, lag.max = h, plot = FALSE, na.action = na.pass)$acf)[-1]        ## nolint
-    pacf_vals <- as.numeric(pacf(residuals, lag.max = h, plot = FALSE, na.action = na.pass)$acf)          ## nolint
+    acf_vals <- as.numeric(acf(residuals, lag.max = h, plot = FALSE, na.action = na.pass)$acf)[-1]                                              ## nolint
+    pacf_vals <- as.numeric(pacf(residuals, lag.max = h, plot = FALSE, na.action = na.pass)$acf)                                                ## nolint
 
     ## practical test
     practical_pass_pacf <- (!any(abs(pacf_vals) > ar_lim_practical))
@@ -1411,10 +1476,10 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
     pacf_exc <- sum(abs(pacf_vals) > threshold)
 
     ## Calculate global p-values: P(X >= x)
-    ## pbinom with lower.tail = FALSE computes P(X > q), so we evaluate at (x - 1)                ## nolint
+    ## pbinom with lower.tail = FALSE computes P(X > q), so we evaluate at (x - 1)                                                              ## nolint
     ## We return 1 if x == 0, as pbinom(-1, ...) will return 1.
     p_val_acf <- pbinom(acf_exc - 1, size = h, prob = 0.05, lower.tail = FALSE)
-    p_val_pacf <- pbinom(pacf_exc - 1, size = h, prob = 0.05, lower.tail = FALSE)                 ## nolint
+    p_val_pacf <- pbinom(pacf_exc - 1, size = h, prob = 0.05, lower.tail = FALSE)                                                               ## nolint
 
     ## The binomial test passes if the probability of seeing this many
     ## exceedances by chance is greater than the user-specified ARprob tolerance
@@ -1458,16 +1523,22 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
     stop("invalid mode provided to hflmds()...")
   }
 
+  model_fits <- list()
   ars <- -1
   residuals_whitened <- FALSE
   while ((!residuals_whitened) && (ars < max_ar_to_check)) {
     ars <- ars + 1
-    if (verbose) cat("Fitting HFLMDS model with AR(", ars, ") error modeling...\n")                                 ## nolint
+    if (verbose) cat("Fitting HFLMDS model with AR(", ars, ") error modeling...\n")                                                             ## nolint
     mod_i <- hflmds_inner(x = x_train, y = y_train, ars = ars,
                           m = m, max_lag = max_lag,
-                          center = center, verbose = verbose,
-                          n_cores = n_cores,
-                          dvec_selection_method = dvec_selection_method)
+                          n_grid = n_grid, n_gp = n_gp,
+                          w_h_range = w_h_range, w_v_range = w_v_range,
+                          hp_datasplit = hp_datasplit,
+                          nq1 = nq1, nq2 = nq2, q_range = q_range,
+                          dvec_datasplit = dvec_datasplit,
+                          dvec_selection_method = dvec_selection_method,
+                          d_v_diff = d_v_diff, center = center,
+                          verbose = verbose, n_cores = n_cores)
     residuals_whitened <- tryCatch(
       expr = {
         residual_whiteness(mod_i$b_residuals)
@@ -1481,6 +1552,8 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
           is.na(residuals_whitened)) {
       stop("Residual whiteness could not be determined.")
     }
+
+    model_fits[[as.character(ars)]] <- mod_i
   }
 
   if (!residuals_whitened) {
@@ -1498,7 +1571,8 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
     first_day_index = first_day_test,
     m = m,
     max_lag = max_lag,
-    ars = 0
+    ars = 0,
+    remove_na_rows = remove_na_rows
   )
 
   ## calculate BETA ONLY predictive kge on RAW data
@@ -1509,32 +1583,35 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
     first_day_index = first_day_test,
     m = m,
     max_lag = max_lag,
-    ars = 0
+    ars = 0,
+    remove_na_rows = remove_na_rows
   )
 
   list(
     pred_beta = mod_i$pred_beta,
     pred_ars = ars,
-    scores = list(kge = kge_score, r2 = r2_score)
+    scores = list(kge = kge_score, r2 = r2_score),
+    all_model_fits = model_fits
   )
 }
 
 ## inner function; fits an hflmds model with specified degree of AR process
 ## used to model residuals.
-#' @return list of pred_beta, the estimated $B(s, t) coefficients and b_residuals,                                  ## nolint
+#' @return list of pred_beta, the estimated $B(s, t) coefficients and b_residuals,                                                              ## nolint
 #' which are the residuals of X %% b - y. Note that b != B. These residuals are
 #' the ones present when the convovled b coefficients are used for prediction
-#' TODO: document this fully
-hflmds_inner <- function(x, y, ars, center, verbose, m, max_lag, n_cores,                                           ## nolint
-                         n_grid, n_gp, w_h_range, w_v_range, hp_datasplit, d_v_diff,                                ## nolint
-                         nq1, nq2, max_q, dvec_datasplit, dvec_selection_method) {                                                                   ## nolint
+#' TODO: document this
+hflmds_inner <- function(x, y, ars, center, m, max_lag,
+                         n_grid, n_gp, w_h_range, w_v_range, hp_datasplit, k_folds_hp, use_hp_prior,                                            ## nolint
+                         k_folds_dvec, grp_norm_method, nq1, nq2, q_range, dvec_datasplit, dvec_selection_method,                               ## nolint
+                         n_cores, verbose, d_v_diff, remove_na_rows) {
 
   ## perform checks on x and y
   if (length(x) != length(y)) {
     stop("x and y must have equal lengths.")
   }
   if (length(x) %% (m + 1) != 0L) {
-    stop("x and y must contain complete annual cycles.")
+    stop("x and y must contain complete cycles.")
   }
 
   ## if indicated, remove the seasonal signal from x and y
@@ -1551,69 +1628,48 @@ hflmds_inner <- function(x, y, ars, center, verbose, m, max_lag, n_cores,       
     y <- as.vector(t(ymat))
   }
 
-  ## optimize hyperparameters
+  ## optimize hyperparameters with no sparsity constraints
   init_hp_fit_info <- optimize_hyperparameters(m = m, max_lag = max_lag, ars = ars,                                 ## nolint
                                                n_grid = n_grid, n_gp = n_gp,
                                                w_h_range = w_h_range, w_v_range = w_v_range,                        ## nolint
                                                x = x, y = y, dvec = NULL, datasplit = hp_datasplit,                 ## nolint
+                                               k_folds_for_cv = k_folds_hp, large_hp_pseudoprior = use_hp_prior,    ## nolint
+                                               d_v_diff = d_v_diff, remove_na_rows = remove_na_rows,                ## nolint
                                                verbose = verbose, n_cores = n_cores)                                ## nolint
   hyperparams_init <- init_hp_fit_info$hyperparameters
 
-  ## fit (an) initial model
-  b_init <- perform_fit(m = m, max_lag = max_lag, ars = ars,
-                         w_h = hyperparams_init$w_h, w_v = hyperparams_init$w_v,                                    ## nolint
-                         x = x, y = y, first_day_index = 1, dvec = NULL)                                            ## nolint
-  if (ars > 0) {
-    tryCatch(expr = {
-      b_init <- get_beta_from_b_safely(b_init,
-                                       m = m,
-                                       max_lag = max_lag,
-                                       ars = ars,
-                                       dvec = NULL)
-    }, error = function(e) {
-      stop("error non-stationary estimate produced during initial fit\n")
-    })
-  }
-
-  ## optimize dvec using EITHER
-  ##  1. elbow method (cheaper but more aggressive)
-  ##  2. "sparsest model within standard error" method (less aggressive but more computationally expensive)         ## nolint
-  if (dvec_selection_method == "elbow") {
-    dvec_fit_info <- optimize_dvec_elbow(beta_est = b_init, m = m, max_lag = max_lag, ars = ars,                    ## nolint
-                                         x = x, y = y, w_h = hyperparams_init$w_h, w_v = hyperparams_init$w_v,      ## nolint
-                                         nq1 = nq1, nq2 = nq2, max_q = max_q,
-                                         datasplit = dvec_datasplit,
-                                         verbose = verbose, n_cores = n_cores)
-  } else {
-    if (dvec_selection_method != "within_se") {
-      warning(paste0(
-        "Invalid dvec_selection_method (", dvec_selection_method, ")",
-        ". Defaulting to \"within_se\""
-      ))
-    }
-    dvec_fit_info <- NA
-    stop("NEW OPTIMIZE_DVEC METHOD NOT IMPLEMENTED")
-  }
-  optimal_dvec <- dvec_fit_info$delta
+  ## optimize dvec using optimal hyperparameters
+  dvec_fit_info <- optimize_dvec(w_h = hyperparams_init$w_h, w_v = hyperparams_init$w_v,                            ## nolint
+                                 m = m, max_lag = max_lag, ars = ars, x = x, y = y,                                 ## nolint
+                                 q_sel_method = dvec_selection_method, q_range = q_range,                           ## nolint
+                                 nq1 = nq1, nq2 = nq2, grp_norm_calc_method = grp_norm_method,                      ## nolint
+                                 datasplit = dvec_datasplit, k_folds_for_cv = k_folds_dvec,                         ## nolint
+                                 d_v_diff = d_v_diff, remove_na_rows = remove_na_rows,                              ## nolint
+                                 verbose = verbose, n_cores = n_cores)
+  optimal_dvec <- dvec_fit_info$final_dvec
 
   ## refit hyperparameters using optimal dvec
   final_hp_fit_info <- optimize_hyperparameters(m = m, max_lag = max_lag, ars = ars,                                ## nolint
                                                 n_grid = n_grid, n_gp = n_gp,
                                                 w_h_range = w_h_range, w_v_range = w_v_range,                       ## nolint
                                                 x = x, y = y, dvec = optimal_dvec, datasplit = hp_datasplit,        ## nolint
+                                                k_folds_for_cv = k_folds_hp, large_hp_pseudoprior = use_hp_prior,   ## nolint
+                                                d_v_diff = d_v_diff, remove_na_rows = remove_na_rows,               ## nolint
                                                 verbose = verbose, n_cores = n_cores)                               ## nolint
   hyperparams_final <- final_hp_fit_info$hyperparameters
 
   ## perform final model fit
   b_final <- perform_fit(m = m, max_lag = max_lag, ars = ars,
                          w_h = hyperparams_final$w_h, w_v = hyperparams_final$w_v,                                  ## nolint
-                         x = x, y = y, first_day_index = 1, dvec = optimal_dvec)                                    ## nolint
+                         x = x, y = y, first_day_index = 1, dvec = optimal_dvec,                                    ## nolint
+                         d_v_diff = d_v_diff, remove_na_rows = remove_na_rows)
 
   ## calculate the residuals of the convolved b coefficients when used on
-  ## full x, y series
+  ## full x, y series for use in outer loop's whiteness test
   prediction <- calculate_yhat(bvec = b_final, x = x, y = y,
                                first_day_index = 1,
-                               m = m, max_lag = max_lag, ars = ars)
+                               m = m, max_lag = max_lag, ars = ars,
+                               remove_na_rows = remove_na_rows)
   y_hat <- prediction$y_hat
   y_trunc <- prediction$y_true
 
@@ -1629,6 +1685,12 @@ hflmds_inner <- function(x, y, ars, center, verbose, m, max_lag, n_cores,       
     })
   }
 
-  ## FIXME: make sure to return EVERYTHING so that this code is fully observable post-mortem ## nolint
-  list(pred_beta = b_final, b_residuals = b_residuals)
+  list(
+    pred_beta = b_final,
+    b_residuals = b_residuals,
+    ars = ars,
+    initial_hp_fit_info = init_hp_fit_info,
+    dvec_fit_info = dvec_fit_info,
+    final_hp_fit_info = final_hp_fit_info
+  )
 }
