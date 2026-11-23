@@ -62,9 +62,6 @@ is_stationary <- function(phi, tolerance = 1e-6) {
 #' matrix should be trimmed to disinclude any rows where either the target
 #' or covariates are NA
 #'
-#' @param dvec if provided, corresponds to a 365-length vector that lists the
-#' number of effective lags s to consider (starting at 0) on day i of the cycle
-#'
 #' @return a list containing design_matrix, a matrix built from lagged values of
 #' x (and y if ars !=0) and masked according to dvec, and a truncated y vector
 #' such that design matrix %*% bvec ~ y
@@ -315,6 +312,11 @@ calculate_yhat <- function(bvec, x, y,
                            first_day_index,
                            m, max_lag, ars,
                            remove_na_rows) {
+  if (remove_na_rows) {
+    warning("running calculate_yhat with remove_na_rows = TRUE can return
+    a prediction vector that has had its temporal structure disturbed.")
+  }
+
   design <- get_design_matrix(x = x, y = y,
                               first_day_index = first_day_index,
                               m = m, max_lag = max_lag,
@@ -623,7 +625,7 @@ optimize_hyperparameters <- function(m, max_lag, ars,
   ## be split into train/val splits
   design_mat_full <- get_design_matrix(
     x, y, first_day_index = 1, m = m,
-    max_lag = max_lag, ars = ars, remove_na_rows = TRUE
+    max_lag = max_lag, ars = ars, remove_na_rows = remove_na_rows
   )
 
   ## precompute all training/validation data pairs
@@ -993,7 +995,7 @@ optimize_dvec <- function(
     remove_na_rows = remove_na_rows
   )
 
-  ## define out training/validation split(s)
+  ## partition out training/validation split(s)
   if (is.null(datasplit)) {
     k_folds_for_cv <- 1
     train_val_splits <- list(
@@ -1083,13 +1085,15 @@ optimize_dvec <- function(
         pos_totals_t <- rev(cumsum(rev(beta_t * (beta_t > 0))))
 
         ## if all tail values are 0, return 0 before dividing by min_denom
-        if (pos_totals_t == 0) return(0)
+        if (all(pos_totals_t == 0)) return(rep(0, max_lag))
 
         denom <- max(pos_t_slice_totals[t_index], min_denominator)
         pos_fractions_t <- pos_totals_t / denom
 
         neg_num_frac_t <- rev(cumsum(rev(beta_t < 0))) / rev(seq_len(max_lag))
         neg_weight_frac_t <- rev(cumsum(rev(abs(beta_t * (beta_t < 0)))) / cumsum(rev(abs(beta_t))))                                            ## nolint
+        ## post-hoc correction for anywhere that the abs tail weight is 0
+        neg_weight_frac_t[!is.finite(neg_weight_frac_t)] <- 0
         neg_penalty_t <- (neg_num_frac_t + neg_weight_frac_t) / 2
 
         pos_fractions_t * (1 - neg_penalty_t)
@@ -1177,7 +1181,7 @@ optimize_dvec <- function(
 
         ## mask the data-dependent terms using the sparsity mask
         xtx_ <- fold$xtx[keep_coef, keep_coef, drop = FALSE]
-        xty_ <- fold$xty[keep_coef, keep_coef, drop = FALSE]
+        xty_ <- fold$xty[keep_coef, , drop = FALSE]
 
         ## solve the sparse linear regression
         lhs <- xtx_ + penalty_term_
@@ -1237,9 +1241,18 @@ optimize_dvec <- function(
   ## helper to find the elbow point in a plot of p(e) with optional e smoothing
   get_elbow_index <- function(p, e, smooth_e) {
     df <- data.frame(orig_idx = seq_along(p), x = p, y = e)
-    df <- df[is.finite(df$x) & is.finite(df$y), ]
-    df <- df[!duplicated(df$x), ]
+    df <- df[is.finite(df$x) & is.finite(df$y), , drop = FALSE]
+    df <- df[!duplicated(df$x), , drop = FALSE]
     df <- df[order(df$x), ]
+
+    ## check that we still have enough data to do an elbow check. if not just
+    ## return the best scoring model (highest e)
+    if (nrow(df) <= 6 && nrow(df) >= 1) {
+      warning("Less than 7 unique fits passed to get_elbow_index. Just returning the best scoring fit.")                                        ## nolint
+      return(df$orig_idx[which.max(df$y)])
+    } else if (nrow(df) == 0) {
+      stop("fatal error : there were no finite pair of p and e provided to get_elbow_index()")                                                  ## nolint
+    }
 
     ## if indicated, smooth the y curve using LOESS
     if (smooth_e) {
@@ -1293,7 +1306,10 @@ optimize_dvec <- function(
       ## acheived validation error within 1 standard error of our best observed
       ## validation error
 
-      fits_to_consider <- is.finite(ve) & is.finite(se)
+      fits_to_consider <- is.finite(ve)
+
+      if (sum(fits_to_consider) < 1) stop("fatal error in optimize_dvec: all fits failed and produced NA validation errors")                    ## nolint
+
       qs <- qs[fits_to_consider]
       np <- np[fits_to_consider]
       ve <- ve[fits_to_consider]
@@ -1303,11 +1319,11 @@ optimize_dvec <- function(
       best_ve <- ve[best_ve_idx]
       best_se <- se[best_ve_idx]
 
-      min_acceptable_ve <- best_ve - best_se
-
-      ## as with hyperparameter selection, if standard errors are not available
+      ## as with hyperparameter selection, if standard error is not available
       ## for the best fit, just allow up to a 0.01 reduction in R2
       if (!is.finite(best_se)) best_se <- 0.01
+
+      min_acceptable_ve <- best_ve - best_se
 
       candidate_qs <- qs[ve >= min_acceptable_ve]
 
@@ -1348,7 +1364,7 @@ optimize_dvec <- function(
 
   ## if nq2 > 0, run the second round of q search in parallel over a smaller
   ## neighborhood centered around the best q from the first round
-  if (nq2 > 0) {
+  if ((nq2 > 0) && (best_q_1 > 0)) {
     round_2_qs <- seq(
       from = max(best_q_1 * (1.5 ** -1), q_range[1]),
       to = min(best_q_1 * 1.5, q_range[2]),
@@ -1366,9 +1382,9 @@ optimize_dvec <- function(
     }, n_cores)
 
     ## extract val errors, standard errors, and parameter counts from fits
-    round_2_r2s <- vapply(round_2_scores, function(x) x["r2"], numeric(1))
-    round_2_ses <- vapply(round_2_scores, function(x) x["se"], numeric(1))
-    round_2_nps <- vapply(round_2_scores, function(x) x["np"], numeric(1))
+    round_2_r2s <- vapply(round_2_scores, function(x) x[["r2"]], numeric(1))
+    round_2_ses <- vapply(round_2_scores, function(x) x[["se"]], numeric(1))
+    round_2_nps <- vapply(round_2_scores, function(x) x[["np"]], numeric(1))
 
     ## find the best q from round 2
     best_q_2 <- select_best_q(
@@ -1530,14 +1546,17 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
     ars <- ars + 1
     if (verbose) cat("Fitting HFLMDS model with AR(", ars, ") error modeling...\n")                                                             ## nolint
     mod_i <- hflmds_inner(x = x_train, y = y_train, ars = ars,
-                          m = m, max_lag = max_lag,
+                          m = m, max_lag = max_lag, center = center,
                           n_grid = n_grid, n_gp = n_gp,
                           w_h_range = w_h_range, w_v_range = w_v_range,
                           hp_datasplit = hp_datasplit,
+                          k_folds_hp = k_folds_hp, use_hp_prior = use_hp_prior,
                           nq1 = nq1, nq2 = nq2, q_range = q_range,
                           dvec_datasplit = dvec_datasplit,
+                          k_folds_dvec = k_folds_dvec,
+                          grp_norm_method = grp_norm_method,
                           dvec_selection_method = dvec_selection_method,
-                          d_v_diff = d_v_diff, center = center,
+                          d_v_diff = d_v_diff, remove_na_rows = remove_na_rows,
                           verbose = verbose, n_cores = n_cores)
     residuals_whitened <- tryCatch(
       expr = {
@@ -1587,10 +1606,99 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
     remove_na_rows = remove_na_rows
   )
 
+  ## calculate additional goodness of fit metrics for centered models
+  if (center) {
+    ## pad the test sets to be a length a multiple of m + 1
+    pad_length_test <- (m + 1) - (length(x_test) %% (m + 1))
+    x_test_pad <- c(x_test, rep(NA, pad_length_test))
+    y_test_pad <- c(y_test, rep(NA, pad_length_test))
+
+    ## calculate the test set anomalies and seasonal signals
+    ## NOTE: the first day of the seasonal signal is the first day of the
+    ## test series
+    x_test_m <- matrix(x_test_pad, ncol = m + 1, byrow = TRUE)
+    y_test_m <- matrix(y_test_pad, ncol = m + 1, byrow = TRUE)
+    x_test_signal <- colMeans(x_test_m, na.rm = TRUE)
+    y_test_signal <- colMeans(y_test_m, na.rm = TRUE)
+    x_test_anomalies <- as.numeric(t(sweep(x_test_m, 2, x_test_signal, "-")))[seq_along(x_test)]                                                ## nolint
+    y_test_anomalies <- as.numeric(t(sweep(y_test_m, 2, y_test_signal, "-")))[seq_along(y_test)]                                                ## nolint
+
+    ## calculate the training set y signal for synthetic score calculations
+    pad_length_train <- (m + 1) - (length(x_train) %% (m + 1))
+    y_train_pad <- c(y_train, rep(NA, pad_length_train))
+    y_train_m <- matrix(y_train_pad, ncol = m + 1, byrow = TRUE)
+    y_train_signal <- colMeans(y_train_m, na.rm = TRUE)
+
+    ## calculate the anomaly-only y_hat using ONLY the beta parameters
+    ## note: we forcibly keep na rows here as we need full visibility for
+    ## our later use of the anomalies for the creation of a synthetic raw
+    ## y_hat. we simply remove non-finite pairs (y_hat[i], y_true[i]) before
+    ## calculating any GOF measures
+    anomaly_prediction <- calculate_yhat(
+      bvec = mod_i$pred_beta,
+      x = x_test_anomalies,
+      y = y_test_anomalies,
+      first_day_index = first_day_test,
+      m = m, max_lag = max_lag, ars = 0,
+      remove_na_rows = FALSE
+    )
+    y_hat_anomalies <- anomaly_prediction$y_hat
+    y_true_anomalies <- anomaly_prediction$y_true
+
+    ## create a synthetic y_hat by adding the seasonal mean (estimated from
+    ## only the training streamflow data) back to the predicted anomalies
+    synthetic_climatology <- y_train_signal[
+      (((seq_along(y_true_anomalies) + (max_lag - 1)) - 1) %% (m + 1)) + 1
+    ]
+    y_hat_synthetic <- synthetic_climatology + y_hat_anomalies
+
+    ## trim y_test
+    y_true_synthetic <- y_test[seq.int(max_lag, length(y_test))]
+
+    ## remove any NA pairs from both sets (synthetic and raw) and ensure format
+    ## is numeric
+    keep_synthetic <- is.finite(y_true_synthetic) & is.finite(y_hat_synthetic)
+    y_true_synthetic <- y_true_synthetic[keep_synthetic]
+    y_hat_synthetic <- y_hat_synthetic[keep_synthetic]
+    keep_anomalies <- is.finite(y_true_anomalies) & is.finite(y_hat_anomalies)
+    y_true_anomalies <- y_true_anomalies[keep_anomalies]
+    y_hat_anomalies <- y_hat_anomalies[keep_anomalies]
+
+    ## define helper for R2
+    calculate_r2_metric <- function(sim, obs) {
+      sim <- as.numeric(sim)
+      obs <- as.numeric(obs)
+      1 - ((sum((sim - obs) ** 2)) / (sum((obs - mean(obs)) ** 2)))
+    }
+
+    ## calculate GOF measures
+    anom_only_kge <- hydroGOF::KGE(
+      sim = as.numeric(y_hat_anomalies),
+      obs = as.numeric(y_true_anomalies)
+    )
+    anom_only_r2 <- calculate_r2_metric(
+      sim = y_hat_anomalies, obs = y_true_anomalies
+    )
+    synthetic_kge <- hydroGOF::KGE(
+      sim = as.numeric(y_hat_synthetic),
+      obs = as.numeric(y_true_synthetic)
+    )
+    synthetic_r2 <- calculate_r2_metric(
+      sim = y_hat_synthetic, obs = y_true_synthetic
+    )
+  } else {
+    anom_only_kge <- NA_real_
+    synthetic_kge <- NA_real_
+    anom_only_r2 <- NA_real_
+    synthetic_r2 <- NA_real_
+  }
+
   list(
     pred_beta = mod_i$pred_beta,
     pred_ars = ars,
-    scores = list(kge = kge_score, r2 = r2_score),
+    raw_scores = list(kge = kge_score, r2 = r2_score),
+    anom_only_scores = list(kge = anom_only_kge, r2 = anom_only_r2),
+    synthetic_scores = list(kge = synthetic_kge, r2 = synthetic_r2),
     all_model_fits = model_fits
   )
 }
@@ -1666,10 +1774,13 @@ hflmds_inner <- function(x, y, ars, center, m, max_lag,
 
   ## calculate the residuals of the convolved b coefficients when used on
   ## full x, y series for use in outer loop's whiteness test
+  ## for this purpose, we do NOT remove the NA rows because this would destroy
+  ## the temporal structure of our residuals (if NAs are present) and would
+  ## invalidate our later whiteness checks
   prediction <- calculate_yhat(bvec = b_final, x = x, y = y,
                                first_day_index = 1,
                                m = m, max_lag = max_lag, ars = ars,
-                               remove_na_rows = remove_na_rows)
+                               remove_na_rows = FALSE)
   y_hat <- prediction$y_hat
   y_trunc <- prediction$y_true
 
