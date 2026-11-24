@@ -622,44 +622,54 @@ optimize_hyperparameters <- function(m, max_lag, ars,
   ## b parameters. fix this without creating data leakage.
 
   ## build entire design matrix using all data which will later
-  ## be split into train/val splits
-  design_mat_full <- get_design_matrix(
+  ## be split into train/val splits. force remove_na_rows = FALSE
+  ## so that the rows of both matrices align exactly
+  design_mat_full_ar <- get_design_matrix(
     x, y, first_day_index = 1, m = m,
-    max_lag = max_lag, ars = ars, remove_na_rows = remove_na_rows
+    max_lag = max_lag, ars = ars, remove_na_rows = FALSE
   )
+  design_mat_full_no_ar <- get_design_matrix(
+    x, y, first_day_index = 1, m = m,
+    max_lag = max_lag, ars = 0, remove_na_rows = FALSE
+  )
+  n_eligible_rows <- nrow(design_mat_full_ar$design_matrix)
+  stopifnot(n_eligible_rows == nrow(design_mat_full_no_ar$design_matrix))
 
   ## precompute all training/validation data pairs
-  default_val_starts <- floor(seq(from = 1 - datasplit[2], to = 0, by = -datasplit[2]) * nrow(design_mat_full$design_matrix))                   ## nolint
-  val_length_d <- floor(datasplit[2] * nrow(design_mat_full$design_matrix))
-  train_length_d <- nrow(design_mat_full$design_matrix) - val_length_d
+  ## use the AR-aware matrix for training but the AR-unaware model for val.
+  ## as we want to optimize the hyperparameters such that they increase the
+  ## predictive power of the B(s, t) coefficients, not the AR coefficients
+  default_val_starts <- floor(seq(from = 1 - datasplit[2], to = 0, by = -datasplit[2]) * n_eligible_rows)                   ## nolint
+  val_length_d <- floor(datasplit[2] * n_eligible_rows)
+  train_length_d <- n_eligible_rows - val_length_d
   train_val_splits <- lapply(
     seq_len(k_folds_for_cv),
     function(fold_index) {
       if (fold_index <= length(default_val_starts)) {
         val_start <- default_val_starts[fold_index]
       } else {
-        val_start <- floor(runif(1, min = 0, max = 1) * nrow(design_mat_full$design_matrix))                                                    ## nolint
+        val_start <- floor(runif(1, min = 0, max = 1) * n_eligible_rows)                                                    ## nolint
       }
       val_end <- val_start + val_length_d - 1
-      val_indexes <- ((seq(from = val_start, to = val_end, by = 1) - 1) %% nrow(design_mat_full$design_matrix)) + 1                             ## nolint
+      val_indexes <- ((seq(from = val_start, to = val_end, by = 1) - 1) %% n_eligible_rows) + 1                             ## nolint
 
       train_start <- val_end + 1
       train_end <- train_start + train_length_d - 1
-      train_indexes <- ((seq(from = train_start, to = train_end, by = 1) - 1) %% nrow(design_mat_full$design_matrix)) + 1                       ## nolint
+      train_indexes <- ((seq(from = train_start, to = train_end, by = 1) - 1) %% n_eligible_rows) + 1                       ## nolint
 
       list(
-        train_mat = design_mat_full$design_matrix[train_indexes, , drop = FALSE],                                                               ## nolint
-        train_y = design_mat_full$y_trunc[train_indexes],
-        val_mat = design_mat_full$design_matrix[val_indexes, , drop = FALSE],
-        val_y_trunc = design_mat_full$y_trunc[val_indexes],
+        train_mat = design_mat_full_ar$design_matrix[train_indexes, , drop = FALSE],                                        ## nolint
+        train_y = design_mat_full_ar$y_trunc[train_indexes],
+        val_mat = design_mat_full_no_ar$design_matrix[val_indexes, , drop = FALSE],                                         ## nolint
+        val_y_trunc = design_mat_full_no_ar$y_trunc[val_indexes],
         train_indices = train_indexes,
         val_indices = val_indexes
       )
     }
   )
 
-  ## precalculate our dvec column mask
-  keep_coef <- seq_len(ncol(design_mat_full$design_matrix))
+  ## precalculate our dvec column mask (for training i.e. AR-aware)
+  keep_coef <- seq_len(ncol(design_mat_full_ar$design_matrix))
   if (!is.null(dvec)) {
     keep_coef <- c(
       unlist(Map(
@@ -698,7 +708,7 @@ optimize_hyperparameters <- function(m, max_lag, ars,
         ## Combine pre-computed matrices for this specific fold
         lhs <- fold$xtx + exp(w_h) * h_penalty + exp(w_v) * v_penalty
 
-        fit <- numeric(ncol(design_mat_full$design_matrix))
+        fit <- numeric(ncol(design_mat_full_ar$design_matrix))
         fit[keep_coef] <- Matrix::solve(lhs, fold$xty)
 
         if (ars > 0) {
@@ -988,51 +998,57 @@ optimize_dvec <- function(
   ## b parameters. fix this without creating data leakage.
 
   ## build entire design matrix using all data which will later
-  ## be split into train/val splits
-  design_mat_full <- get_design_matrix(
+  ## be split into train/val splits. force remove_na_rows = FALSE
+  ## so that the rows of both matrices align exactly
+  design_mat_full_ar <- get_design_matrix(
     x, y, first_day_index = 1, m = m,
-    max_lag = max_lag, ars = ars,
-    remove_na_rows = remove_na_rows
+    max_lag = max_lag, ars = ars, remove_na_rows = FALSE
   )
+  design_mat_full_no_ar <- get_design_matrix(
+    x, y, first_day_index = 1, m = m,
+    max_lag = max_lag, ars = 0, remove_na_rows = FALSE
+  )
+  n_eligible_rows <- nrow(design_mat_full_ar$design_matrix)
+  stopifnot(n_eligible_rows == nrow(design_mat_full_no_ar$design_matrix))
 
   ## partition out training/validation split(s)
   if (is.null(datasplit)) {
     k_folds_for_cv <- 1
     train_val_splits <- list(
       list(
-        train_mat = design_mat_full$design_matrix,
-        train_y = design_mat_full$y_trunc,
-        val_mat = design_mat_full$design_matrix,
-        val_y_trunc = design_mat_full$y_trunc,
-        train_indices = seq_len(nrow(design_mat_full$design_matrix)),
-        val_indices = seq_len(nrow(design_mat_full$design_matrix))
+        train_mat = design_mat_full_ar$design_matrix,
+        train_y = design_mat_full_ar$y_trunc,
+        val_mat = design_mat_full_no_ar$design_matrix,
+        val_y_trunc = design_mat_full_no_ar$y_trunc,
+        train_indices = seq_len(n_eligible_rows),
+        val_indices = seq_len(n_eligible_rows)
       )
     )
   } else {
     ## precompute all training/validation data pairs
-    default_val_starts <- floor(seq(from = 1 - datasplit[2], to = 0, by = -datasplit[2]) * nrow(design_mat_full$design_matrix))                 ## nolint
-    val_length_d <- floor(datasplit[2] * nrow(design_mat_full$design_matrix))
-    train_length_d <- nrow(design_mat_full$design_matrix) - val_length_d
+    default_val_starts <- floor(seq(from = 1 - datasplit[2], to = 0, by = -datasplit[2]) * n_eligible_rows)                 ## nolint
+    val_length_d <- floor(datasplit[2] * n_eligible_rows)
+    train_length_d <- n_eligible_rows - val_length_d
     train_val_splits <- lapply(
       seq_len(k_folds_for_cv),
       function(fold_index) {
         if (fold_index <= length(default_val_starts)) {
           val_start <- default_val_starts[fold_index]
         } else {
-          val_start <- floor(runif(1, min = 0, max = 1) * nrow(design_mat_full$design_matrix))                                                  ## nolint
+          val_start <- floor(runif(1, min = 0, max = 1) * n_eligible_rows)                                                    ## nolint
         }
         val_end <- val_start + val_length_d - 1
-        val_indexes <- ((seq(from = val_start, to = val_end, by = 1) - 1) %% nrow(design_mat_full$design_matrix)) + 1                           ## nolint
+        val_indexes <- ((seq(from = val_start, to = val_end, by = 1) - 1) %% n_eligible_rows) + 1                             ## nolint
 
         train_start <- val_end + 1
         train_end <- train_start + train_length_d - 1
-        train_indexes <- ((seq(from = train_start, to = train_end, by = 1) - 1) %% nrow(design_mat_full$design_matrix)) + 1                     ## nolint
+        train_indexes <- ((seq(from = train_start, to = train_end, by = 1) - 1) %% n_eligible_rows) + 1                       ## nolint
 
         list(
-          train_mat = design_mat_full$design_matrix[train_indexes, , drop = FALSE],                                                             ## nolint
-          train_y = design_mat_full$y_trunc[train_indexes],
-          val_mat = design_mat_full$design_matrix[val_indexes, , drop = FALSE],
-          val_y_trunc = design_mat_full$y_trunc[val_indexes],
+          train_mat = design_mat_full_ar$design_matrix[train_indexes, , drop = FALSE],                                        ## nolint
+          train_y = design_mat_full_ar$y_trunc[train_indexes],
+          val_mat = design_mat_full_no_ar$design_matrix[val_indexes, , drop = FALSE],                                         ## nolint
+          val_y_trunc = design_mat_full_no_ar$y_trunc[val_indexes],
           train_indices = train_indexes,
           val_indices = val_indexes
         )
@@ -1130,7 +1146,7 @@ optimize_dvec <- function(
   train_val_splits <- lapply(train_val_splits, function(fold) {
     lhs <- fold$xtx + penalty_term
 
-    fit <- numeric(ncol(design_mat_full$design_matrix))
+    fit <- numeric(ncol(design_mat_full_ar$design_matrix))
     fit <- Matrix::solve(lhs, fold$xty)
 
     if (ars > 0) {
@@ -1186,7 +1202,7 @@ optimize_dvec <- function(
         ## solve the sparse linear regression
         lhs <- xtx_ + penalty_term_
 
-        fit <- numeric(ncol(design_mat_full$design_matrix))
+        fit <- numeric(ncol(design_mat_full_ar$design_matrix))
         fit[keep_coef] <- Matrix::solve(lhs, xty_)
 
         ## retrieve the beta coefficients from the linear regression solution
@@ -1256,9 +1272,14 @@ optimize_dvec <- function(
 
     ## if indicated, smooth the y curve using LOESS
     if (smooth_e) {
-      df$y_smooth <- predict(
-        loess(y ~ x, data = df, span = 0.1, degree = 1)    ## FIXME: think more carfully about these harcoded params                            ## nolint
-      )
+      df$y_smooth <- tryCatch(expr = {
+        predict(
+          loess(y ~ x, data = df, span = 0.05, degree = 1)                                                                                      ## nolint
+        )
+      }, error = function(e) {
+        cat("error (", print(e), ")", "during LOESS smoothing in optimize_dvec. defaulting to the use of the unsmoothed curve.")                ## nolint
+        df$y
+      })
     } else {
       df$y_smooth <- df$y
     }
@@ -1468,15 +1489,60 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
   ## perform both a statistical and practical test on PACF of residuals
   ## (up to lag log_10(n)); return TRUE if either test passes
   residual_whiteness <- function(residuals) {
+    if (!is.numeric(residuals) || !is.null(dim(residuals))) {
+      stop("residual whiteness requires a numeric vector.")
+    }
+
     n <- length(residuals)
 
-    ## Determine max lag h using the 10 * log10(N) heuristic
-    h <- as.integer(10 * log10(n))
+    if (n < 2L) stop("residual whiteness: fewer than two time positions.")
+    if (any(is.infinite(residuals))) {
+      stop("Residual whiteness: infinite residuals indicate a numerical failure.")                                                              ## nolint
+    }
+    ## preserve missing (NA) time positions; dropping them changes the lags.
+    observed <- is.finite(residuals)
+    neff <- sum(observed)
+    if (neff < 2L) stop("Residual whiteness: fewer than two finite residuals.")
+    finite_residuals <- residuals[observed]
+    if (all(finite_residuals == finite_residuals[1L])) {
+      print("Residual whiteness is undefined: residuals have zero variation.")
+      return(TRUE)
+    }
+    h <- min(as.integer(10 * log10(n)), n - 1L)
 
-    ## Run ACF and PACF
-    ## Note: acf() includes lag 0 (which is always 1), so we drop it with [-1]
-    acf_vals <- as.numeric(acf(residuals, lag.max = h, plot = FALSE, na.action = na.pass)$acf)[-1]                                              ## nolint
-    pacf_vals <- as.numeric(pacf(residuals, lag.max = h, plot = FALSE, na.action = na.pass)$acf)                                                ## nolint
+    ## Conservative support guard, not a statistical power guarantee:
+    ## require more observed pairs per lag than fitted PACF parameters.
+    pair_counts <- vapply(seq_len(h), function(k) {
+      sum(observed[seq_len(n - k)] & observed[seq.int(k + 1L, n)])
+    }, numeric(1))
+    if (any(pair_counts < h + 2L)) {
+      stop(sprintf(paste0("Residual whiteness: insufficient observed lag pairs ",                                                               ## nolint
+                          "(minimum %d; require at least %d at each of %d lags)."),                                                             ## nolint
+                   min(pair_counts), h + 2L, h))
+    }
+    residuals[!observed] <- NA_real_
+    ## Scale before covariance calculations to avoid overflow/underflow.
+    residuals <- residuals / max(abs(finite_residuals))
+    acf_all <- as.numeric(stats::acf(residuals, lag.max = h, plot = FALSE,
+                                     na.action = na.pass)$acf)
+    if (length(acf_all) != h + 1L || any(!is.finite(acf_all))) {
+      stop("Residual whiteness: some requested autocorrelations are undefined.")
+    }
+    ## Missing-data ACF estimates need not form a valid covariance sequence.
+    covariance_ok <- tryCatch({
+      chol(toeplitz(acf_all))
+      TRUE
+    }, error = function(e) FALSE)
+    if (!covariance_ok) {
+      stop("Residual whiteness: estimated correlation matrix is not positive definite.")                                                        ## nolint
+    }
+    acf_vals <- acf_all[-1L]
+    pacf_vals <- as.numeric(stats::pacf(residuals, lag.max = h, plot = FALSE,
+                                        na.action = na.pass)$acf)
+    if (length(pacf_vals) != h || any(!is.finite(pacf_vals)) ||
+          any(abs(pacf_vals) > 1)) {
+      stop("Residual whiteness: partial autocorrelations could not be assessed.")                                                               ## nolint
+    }
 
     ## practical test
     practical_pass_pacf <- (!any(abs(pacf_vals) > ar_lim_practical))
