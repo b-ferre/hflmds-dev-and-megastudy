@@ -213,6 +213,8 @@ get_regularization_mats <- function(m, max_lag, ars, d_v_diff) {
 ###################################
 #' TODO: document
 get_keep_coef <- function(dvec, m, max_lag, ars) {
+  if (is.null(dvec)) dvec <- rep(max_lag, m + 1L)
+
   n_days <- m + 1L
   l <- max_lag + ars
   n_keep <- vapply(seq_len(n_days), function(t) {
@@ -919,15 +921,23 @@ optimize_hyperparameters <- function(m, max_lag, ars,
 
   ########################### OPTIMUM DETECTION ###############################
 
+  ## book-keeping for post-mortem tracing function
+  tolerance <- NA_real_
+  tolerance_is_fallback <- FALSE
+  acceptable <- is.finite(grid_r2s)
+
   ## of all combinations tested, find the best pair and return
   if (large_hp_pseudoprior) {
-    ## we use a standard error that assumes independent folds; warn user if
+    ## we use a standard error that assumes ~independent folds; warn user if
     ##  this is not true as this may make our selection rule overly flexible
-    if (k_folds_for_cv * datasplit[2] > 1) warning(paste0(
-      "optimize_hyperparameters is using the standard error selection method",
-      " which assumes independent folds, but with k = ", k_folds_for_cv,
-      " and val_frac = ", datasplit[2], "this assumption does not hold."
-    ))
+    if (!is.null(datasplit) && k_folds_for_cv * datasplit[2] > 1 + 1e-8) {
+      warning(paste0(
+        "optimize_hyperparameters is using standard error method which",
+        " assumes independent folds. However, with k = ", k_folds_for_cv,
+        " and val_frac = ", datasplit[2],
+        ", so this assumption does not hold."
+      ))
+    }
 
     ## find the absolute best validation accuracy across all tested w_h/w_v
     ## pairs, as well as its standard error, if available
@@ -940,11 +950,13 @@ optimize_hyperparameters <- function(m, max_lag, ars,
     ## best validation accuracy, default to a tolerance of up to a 0.01 drop in
     ## validation R2
     if (is.na(max_se)) warning("tolerance for hp prior is unavailable, defaulting to 0.01...")                                                  ## nolint
+    tolerance_is_fallback <- is.na(max_se)
     tolerance <- if (is.na(max_se)) 0.01 else max_se
 
     ## identify all candidate w_h/w_v pairs that scored within tolerance of the
     ## best accuracy
     striking_distance_idx <- which(grid_r2s >= (max_r2 - tolerance))
+    acceptable <- seq_along(grid_r2s) %in% striking_distance_idx
 
     w_h_pool <- grid_cells$w_h[striking_distance_idx]
     w_v_pool <- grid_cells$w_v[striking_distance_idx]
@@ -961,8 +973,8 @@ optimize_hyperparameters <- function(m, max_lag, ars,
     ## strength. we prioritize w_h because it is more in line with the
     ## physics of catchment hydrology to expect a large degree of day-
     ## to-day smoothing than lag-to-lag smoothing
-    weight_h <- 0.75
-    weight_v <- 0.25
+    weight_h <- 0.65
+    weight_v <- 0.35
     hp_mag <- sqrt((weight_h * scaled_w_h)^2 + (weight_v * scaled_w_v)^2)
 
     ## select the hyperparameter pair with the largest combined hyperparameter
@@ -990,6 +1002,15 @@ optimize_hyperparameters <- function(m, max_lag, ars,
 
   list(
     hyperparameters = list(w_h = best_w_h, w_v = best_w_v),
+    n_grid = n_grid,
+    selection = list(
+      method = if (large_hp_pseudoprior) "pseudoprior" else "max_r2",
+      selected_idx = best_idx,
+      best_idx = which.max(grid_r2s),
+      tolerance = tolerance,
+      tolerance_is_fallback = tolerance_is_fallback,
+      acceptable = acceptable
+    ),
     search_dataframe = cbind(grid_cells, grid_r2s, grid_ses),
     train_val_split_indexes = lapply(
       train_val_splits,
@@ -1318,7 +1339,11 @@ optimize_dvec <- function(
     }
 
     best_sorted_idx <- which.min(total_rss)
-    df$orig_idx[best_sorted_idx]
+
+    ## return the (possibly smoothed) curve
+    smooth_full <- rep(NA_real_, length(p))
+    smooth_full[df$orig_idx] <- df$y_smooth
+    structure(df$orig_idx[best_sorted_idx], smooth = smooth_full)
   }
 
   ## helper function that takes in a set of validation errors, standard
@@ -1335,15 +1360,23 @@ optimize_dvec <- function(
         e = ve,
         smooth_e = !is.null(datasplit)
       )
-      qs[best_q_index]
+      list(
+        q = qs[best_q_index],
+        idx = as.integer(best_q_index),
+        smoothed = !is.null(datasplit),
+        smooth = attr(best_q_index, "smooth")
+      )
     } else if (q_sel_method == "standard_err") {
       ## we use a standard error that assumes independent folds; warn user if
       ##  this is not true as this may make our selection rule overly flexible
-      if (k_folds_for_cv * datasplit[2] > 1) warning(paste0(
-        "optimize_dvec is using the standard error selection method",
-        " which assumes independent folds, but with k = ", k_folds_for_cv,
-        " and val_frac = ", datasplit[2], "this assumption does not hold."
-      ))
+      if (!is.null(datasplit) && k_folds_for_cv * datasplit[2] > 1 + 1e-8) {
+        warning(paste0(
+          "optimize_dvec is using standard error method which assumes",
+          " independent folds. However, with k = ", k_folds_for_cv,
+          " and val_frac = ", datasplit[2],
+          ", so this assumption does not hold."
+        ))
+      }
 
       ## we want to use the sparsest model (the model with the highest q) that
       ## acheived validation error within 1 standard error of our best observed
@@ -1352,6 +1385,8 @@ optimize_dvec <- function(
       fits_to_consider <- is.finite(ve)
 
       if (sum(fits_to_consider) < 1) stop("fatal error in optimize_dvec: all fits failed and produced NA validation errors")                    ## nolint
+
+      orig_idx <- which(fits_to_consider)
 
       qs <- qs[fits_to_consider]
       np <- np[fits_to_consider]
@@ -1365,13 +1400,27 @@ optimize_dvec <- function(
       ## as with hyperparameter selection, if standard error is not available
       ## for the best fit, just allow up to a 0.01 reduction in R2
       if (!is.finite(best_se)) warning("standard error for delta sel is NA, defaulting to 0.01...")                                             ## nolint
+      tolerance_is_fallback <- !is.finite(best_se)
       if (!is.finite(best_se)) best_se <- 0.01
 
       min_acceptable_ve <- best_ve - best_se
 
       candidate_qs <- qs[ve >= min_acceptable_ve]
 
-      max(candidate_qs)
+      q_chosen <- max(candidate_qs)
+      ok <- ve >= min_acceptable_ve
+      acceptable_full <- rep(FALSE, length(fits_to_consider))
+      acceptable_full[orig_idx[ok]] <- TRUE
+
+      list(
+        q = q_chosen,
+        idx = orig_idx[which(ok & qs == q_chosen)[1]],
+        best_idx = orig_idx[best_ve_idx],
+        threshold = min_acceptable_ve,
+        tolerance = best_se,
+        tolerance_is_fallback = tolerance_is_fallback,
+        acceptable = acceptable_full
+      )
     } else {
       stop(paste0("Invalid q_sel_method (", q_sel_method,
                   ") passed to optimize_dvec...\n"))
@@ -1399,10 +1448,11 @@ optimize_dvec <- function(
   round_1_nps <- vapply(round_1_scores, function(x) x[["np"]], numeric(1))
 
   ## find the best q in round 1
-  best_q_1 <- select_best_q(
+  sel_1 <- select_best_q(
     qs = round_1_qs, np = round_1_nps,
     ve = round_1_r2s, se = round_1_ses
   )
+  best_q_1 <- sel_1$q
 
   ######################## SECOND ROUND OF SEARCH #############################
 
@@ -1431,14 +1481,16 @@ optimize_dvec <- function(
     round_2_nps <- vapply(round_2_scores, function(x) x[["np"]], numeric(1))
 
     ## find the best q from round 2
-    best_q_2 <- select_best_q(
+    sel_2 <- select_best_q(
       qs = round_2_qs, np = round_2_nps,
       ve = round_2_r2s, se = round_2_ses
     )
+    best_q_2 <- sel_2$q
   } else {
     round_2_scores <- NA
     round_2_qs <- NA
     best_q_2 <- NA
+    sel_2 <- NULL
   }
 
   ##################### CALCULATE FINAL DELTA VECTOR ##########################
@@ -1474,6 +1526,18 @@ optimize_dvec <- function(
 
   list(
     final_dvec = final_dvec,
+    q_selection = list(
+      method = q_sel_method,
+      grp_norm_method = grp_norm_calc_method,
+      datasplit = datasplit,
+      k_folds = k_folds_for_cv,
+      round_1 = sel_1,
+      round_2 = sel_2,
+      final_q = best_q_overall
+    ),
+    fold_init = lapply(train_val_splits, function(fold) {
+      list(beta = fold$init_beta_est, grp_norms = fold$init_gp_norms)
+    }),
     round_1_qs = round_1_qs,
     round_1_scores = round_1_scores,
     round_2_qs = round_2_qs,
