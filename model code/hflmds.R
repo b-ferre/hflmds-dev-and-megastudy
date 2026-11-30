@@ -205,6 +205,29 @@ get_regularization_mats <- function(m, max_lag, ars, d_v_diff) {
   list(d_h = d_h, d_v = d_v)
 }
 
+### get a fit mask from dvec ######
+##
+## under convolution, B(s, t) != 0 implies that b(U_t, t) != 0
+## where U_t = max(d_t − 1, maxᵢ(d_{t−i} + i − 1))
+##
+###################################
+#' TODO: document
+get_keep_coef <- function(dvec, m, max_lag, ars) {
+  n_days <- m + 1L
+  l <- max_lag + ars
+  n_keep <- vapply(seq_len(n_days), function(t) {
+    top <- dvec[t]
+    for (i in seq_len(ars)) {
+      d_prev <- dvec[((t - 1L - i) %% n_days) + 1L]
+      if (d_prev >= 1) top <- max(top, d_prev + i)
+    }
+    min(top, l)
+  }, numeric(1))
+  c(unlist(Map(function(t, n) (t - 1L) * l + seq_len(n),
+               seq_len(n_days), n_keep)),
+    n_days * l + seq_len(ars))
+}
+
 ### perform a model fit ###########
 ##
 ## find the optimal set of b coefficients that satisfy:
@@ -264,12 +287,7 @@ perform_fit <- function(m, max_lag, ars, w_h, w_v,
   rhs <- crossprod(design_mat, y_trunc)
 
   ## fit all non-zeroed B(s, t) indices
-  keep <- seq_len(ncol(design_mat))
-  if (!is.null(dvec)) {
-    keep <- c(unlist(Map(function(i, d) (i - 1) * (max_lag + ars) + seq_len(d + ars),                                                           ## nolint
-                         seq_along(dvec), dvec)),
-              (m + 1) * (max_lag + ars) + seq_len(ars))
-  }
+  keep <- get_keep_coef(dvec = dvec, m = m, max_lag = max_lag, ars = ars)
   fit <- numeric(ncol(design_mat))
   fit[keep] <- Matrix::solve(lhs[keep, keep, drop = FALSE], rhs[keep])
   fit
@@ -551,6 +569,108 @@ get_beta_from_b_safely <- function(bvec, m, max_lag, ars, dvec) {
   }
 }
 
+### helper for k-folds CV #########
+##
+## build a set of k training/validation splits
+## that contain all necessary information for
+## (fast) fits, retain eligible target points,
+## and have no overlap between the training and
+## validation data
+##
+###################################
+#' @param 
+#' @return 
+#' TODO: clean up documentation and read through this to make sure it's doing
+#' what I want it to
+## Shared chronological folds for rainfall-only validation of AR-adjusted fits.
+## datasplit = NULL: in-sample scoring. Otherwise datasplit[2] sets the
+## validation fraction in every split, and k sets the number of splits.
+## Validation blocks may overlap across splits; set.seed() controls extra blocks.
+## All returned indices refer to original x/y timestamps, not matrix rows.
+build_model_cv_folds <- function(x, y, m, max_lag, ars, datasplit,
+                                 k_folds_for_cv, remove_na_rows) {
+  stopifnot(length(x) == length(y), length(y) >= max_lag + ars,
+            length(k_folds_for_cv) == 1L, is.finite(k_folds_for_cv),
+            k_folds_for_cv >= 1L, k_folds_for_cv == as.integer(k_folds_for_cv),
+            is.logical(remove_na_rows), length(remove_na_rows) == 1L,
+            !is.na(remove_na_rows))
+  n <- length(y)
+  ar_design <- get_design_matrix(x, y, 1, m, max_lag, ars, FALSE)
+  val_design <- get_design_matrix(x, y, 1, m, max_lag, 0L, FALSE)
+  train_times <- seq.int(max_lag + ars, n)
+  val_times <- seq.int(max_lag, n)
+  complete_history <- function(z, times, offsets) {
+    ok <- rep(TRUE, length(times))
+    for (offset in offsets) ok <- ok & is.finite(z[times - offset])
+    ok
+  }
+  train_ok <- is.finite(y[train_times]) &
+    complete_history(x, train_times, seq_len(max_lag + ars) - 1L) &
+    complete_history(y, train_times, seq_len(ars))
+  val_ok <- is.finite(y[val_times]) &
+    complete_history(x, val_times, seq_len(max_lag) - 1L)
+
+  if (is.null(datasplit)) {
+    assignments <- list(val_times)
+  } else {
+    stopifnot(length(datasplit) == 2L, all(is.finite(datasplit)),
+              all(datasplit > 0 & datasplit < 1),
+              abs(sum(datasplit) - 1) < 1e-8)
+    n_targets <- length(val_times)
+    n_val <- floor(datasplit[2] * n_targets)
+    if (n_val < 1L || n_val >= n_targets) {
+      stop("The holdout fraction must leave training and validation targets.")
+    }
+    ## Start with disjoint blocks working backwards from the end. Additional
+    ## splits use random circular blocks of the same size. Only assignments
+    ## wrap; predictor history always follows the original chronological data.
+    default_starts <- seq.int(n_targets - n_val + 1L, 1L, by = -n_val)
+    assignments <- lapply(seq_len(k_folds_for_cv), function(i) {
+      block_start <- if (i <= length(default_starts)) {
+        default_starts[i]
+      } else {
+        sample.int(n_targets, 1L)
+      }
+      positions <- ((block_start - 1L + seq_len(n_val) - 1L) %% n_targets) + 1L
+      val_times[positions]
+    })
+  }
+
+  lapply(seq_along(assignments), function(i) {
+    held_out <- rep(FALSE, n)
+    if (!is.null(datasplit)) held_out[assignments[[i]]] <- TRUE
+    assigned_train <- !held_out[train_times]
+    history_held_out <- rep(FALSE, length(train_times))
+    for (lag in seq_len(ars)) {
+      history_held_out <- history_held_out | held_out[train_times - lag]
+    }
+    usable_train <- assigned_train & !history_held_out
+    assigned_val <- val_times %in% assignments[[i]]
+    if (!remove_na_rows &&
+          (any(usable_train & !train_ok) || any(assigned_val & !val_ok))) {
+      stop(sprintf("fold %d has nonfinite data; use remove_na_rows = TRUE.", i))
+    }
+    tr <- usable_train & train_ok
+    va <- assigned_val & val_ok
+    if (!any(tr) || !any(va)) {
+      stop(sprintf("fold %d has no usable training or validation targets.", i))
+    }
+    list(
+      train_mat = ar_design$design_matrix[tr, , drop = FALSE],
+      train_y = y[train_times[tr]],
+      val_mat = val_design$design_matrix[va, , drop = FALSE],
+      val_y_trunc = y[val_times[va]],
+      train_indices = train_times[tr],
+      val_indices = val_times[va],
+      val_assigned_indices = assignments[[i]],
+      counts = c(training_used = sum(tr), validation_used = sum(va),
+                 training_missing = sum(usable_train & !train_ok),
+                 training_boundary = sum(assigned_train & history_held_out),
+                 validation_missing = sum(assigned_val & !val_ok))
+    )
+  })
+}
+
 ### hyperparameter optimization ###
 ##
 ## tests different values of w_h and w_v and optimize for performance
@@ -616,69 +736,12 @@ optimize_hyperparameters <- function(m, max_lag, ars,
 
   print("running optimize_hyperparameters...")
 
-  ## FIXME: currently, the validation design mats also make use of
-  ## lagged target values as additional covariates. this is wrong.
-  ## we validate using the beta parameters, not the full fitted
-  ## b parameters. fix this without creating data leakage.
-
-  ## build entire design matrix using all data which will later
-  ## be split into train/val splits. force remove_na_rows = FALSE
-  ## so that the rows of both matrices align exactly
-  design_mat_full_ar <- get_design_matrix(
-    x, y, first_day_index = 1, m = m,
-    max_lag = max_lag, ars = ars, remove_na_rows = FALSE
-  )
-  design_mat_full_no_ar <- get_design_matrix(
-    x, y, first_day_index = 1, m = m,
-    max_lag = max_lag, ars = 0, remove_na_rows = FALSE
-  )
-  n_eligible_rows <- nrow(design_mat_full_ar$design_matrix)
-  stopifnot(n_eligible_rows == nrow(design_mat_full_no_ar$design_matrix))
-
-  ## precompute all training/validation data pairs
-  ## use the AR-aware matrix for training but the AR-unaware model for val.
-  ## as we want to optimize the hyperparameters such that they increase the
-  ## predictive power of the B(s, t) coefficients, not the AR coefficients
-  default_val_starts <- floor(seq(from = 1 - datasplit[2], to = 0, by = -datasplit[2]) * n_eligible_rows)                   ## nolint
-  val_length_d <- floor(datasplit[2] * n_eligible_rows)
-  train_length_d <- n_eligible_rows - val_length_d
-  train_val_splits <- lapply(
-    seq_len(k_folds_for_cv),
-    function(fold_index) {
-      if (fold_index <= length(default_val_starts)) {
-        val_start <- default_val_starts[fold_index]
-      } else {
-        val_start <- floor(runif(1, min = 0, max = 1) * n_eligible_rows)                                                    ## nolint
-      }
-      val_end <- val_start + val_length_d - 1
-      val_indexes <- ((seq(from = val_start, to = val_end, by = 1) - 1) %% n_eligible_rows) + 1                             ## nolint
-
-      train_start <- val_end + 1
-      train_end <- train_start + train_length_d - 1
-      train_indexes <- ((seq(from = train_start, to = train_end, by = 1) - 1) %% n_eligible_rows) + 1                       ## nolint
-
-      list(
-        train_mat = design_mat_full_ar$design_matrix[train_indexes, , drop = FALSE],                                        ## nolint
-        train_y = design_mat_full_ar$y_trunc[train_indexes],
-        val_mat = design_mat_full_no_ar$design_matrix[val_indexes, , drop = FALSE],                                         ## nolint
-        val_y_trunc = design_mat_full_no_ar$y_trunc[val_indexes],
-        train_indices = train_indexes,
-        val_indices = val_indexes
-      )
-    }
+  train_val_splits <- build_model_cv_folds(
+    x, y, m, max_lag, ars, datasplit, k_folds_for_cv, remove_na_rows
   )
 
   ## precalculate our dvec column mask (for training i.e. AR-aware)
-  keep_coef <- seq_len(ncol(design_mat_full_ar$design_matrix))
-  if (!is.null(dvec)) {
-    keep_coef <- c(
-      unlist(Map(
-        function(i, d) (i - 1L) * (max_lag + ars) + seq_len(d + ars),
-        seq_along(dvec), dvec
-      )),
-      (m + 1L) * (max_lag + ars) + seq_len(ars)
-    )
-  }
+  keep_coef <- get_keep_coef(dvec = dvec, m = m, max_lag = max_lag, ars = ars)
 
   ## build our regularization matrices & precompute penalty terms
   regmats <- get_regularization_mats(m, max_lag, ars, d_v_diff = d_v_diff)
@@ -704,25 +767,26 @@ optimize_hyperparameters <- function(m, max_lag, ars,
     tryCatch({
       ## evaluate this hyperparameter pair across all folds
       fold_r2s <- sapply(train_val_splits, function(fold) {
+        tryCatch({
+          ## Combine pre-computed matrices for this specific fold
+          lhs <- fold$xtx + exp(w_h) * h_penalty + exp(w_v) * v_penalty
 
-        ## Combine pre-computed matrices for this specific fold
-        lhs <- fold$xtx + exp(w_h) * h_penalty + exp(w_v) * v_penalty
+          fit <- numeric(ncol(train_val_splits[[1L]]$train_mat))
+          fit[keep_coef] <- Matrix::solve(lhs, fold$xty)
 
-        fit <- numeric(ncol(design_mat_full_ar$design_matrix))
-        fit[keep_coef] <- Matrix::solve(lhs, fold$xty)
+          if (ars > 0) {
+            fit <- get_beta_from_b_safely(fit,
+                                          m = m,
+                                          max_lag = max_lag,
+                                          ars = ars,
+                                          dvec = dvec)
+          }
 
-        if (ars > 0) {
-          fit <- get_beta_from_b_safely(fit,
-                                        m = m,
-                                        max_lag = max_lag,
-                                        ars = ars,
-                                        dvec = dvec)
-        }
+          pred_y <- as.numeric(fold$val_mat %*% fit)
+          r2 <- 1 - sum((pred_y - fold$val_y_trunc)^2) / fold$val_tss
 
-        pred_y <- as.numeric(fold$val_mat %*% fit)
-        r2 <- 1 - sum((pred_y - fold$val_y_trunc)^2) / fold$val_tss
-
-        r2
+          r2
+        }, error = function(e) NA_real_)
       })
 
       ## filter all fits to only include the ones that didn't fail
@@ -741,7 +805,7 @@ optimize_hyperparameters <- function(m, max_lag, ars,
         se = se_r2
       )
     }, error = function(e) {
-      warning(paste0("score_hp failed with w_h/w_v = ", w_h, "/", w_v, "\n"))
+      warning(paste0("score_hp failed with w_h/w_v = ", w_h, "/", w_v, ": ", conditionMessage(e), "\n"))                                        ## nolint
       list(
         r2 = NA_real_,
         se = NA_real_
@@ -812,13 +876,13 @@ optimize_hyperparameters <- function(m, max_lag, ars,
 
       gp <- GP_fit(
         scale_hp(grid_cells[keep, , drop = FALSE]),
-        grid_r2s[keep]
+        pmax(grid_r2s[keep], -1)                   ## clamp R2 to avoid blowing up GP surface                                                   ## nolint
       )
 
       pred <- predict.GP(gp, scale_hp(dense_grid))
       mu <- as.numeric(pred$Y_hat)
       sd <- sqrt(pmax(as.numeric(pred$MSE), 0))
-      imp <- mu - max(grid_r2s[keep])
+      imp <- mu - max(pmax(grid_r2s[keep], -1))     ## clamp R2 to avoid blowing up GP surface                                                  ## nolint
       z <- imp / pmax(sd, .Machine$double.eps)
 
       ei <- imp * pnorm(z) + sd * dnorm(z)
@@ -857,6 +921,14 @@ optimize_hyperparameters <- function(m, max_lag, ars,
 
   ## of all combinations tested, find the best pair and return
   if (large_hp_pseudoprior) {
+    ## we use a standard error that assumes independent folds; warn user if
+    ##  this is not true as this may make our selection rule overly flexible
+    if (k_folds_for_cv * datasplit[2] > 1) warning(paste0(
+      "optimize_hyperparameters is using the standard error selection method",
+      " which assumes independent folds, but with k = ", k_folds_for_cv,
+      " and val_frac = ", datasplit[2], "this assumption does not hold."
+    ))
+
     ## find the absolute best validation accuracy across all tested w_h/w_v
     ## pairs, as well as its standard error, if available
     max_idx <- which.max(grid_r2s)
@@ -867,6 +939,7 @@ optimize_hyperparameters <- function(m, max_lag, ars,
     ## k-folds = 1 or something went awry during the fits for the pair with the
     ## best validation accuracy, default to a tolerance of up to a 0.01 drop in
     ## validation R2
+    if (is.na(max_se)) warning("tolerance for hp prior is unavailable, defaulting to 0.01...")                                                  ## nolint
     tolerance <- if (is.na(max_se)) 0.01 else max_se
 
     ## identify all candidate w_h/w_v pairs that scored within tolerance of the
@@ -901,7 +974,7 @@ optimize_hyperparameters <- function(m, max_lag, ars,
     best_w_v <- grid_cells$w_v[best_idx]
 
     if (verbose) {
-      cat("1-SE Rule applied: Max R2 was", round(max_r2, 4),
+      cat("\"1-SE\" Rule applied: Max R2 was", round(max_r2, 4),
           "| Selected R2 is", round(grid_r2s[best_idx], 4),
           "with penalties (w_h:", round(best_w_h, 2), ",
           w_v:", round(best_w_v, 2), ")\n")
@@ -923,7 +996,9 @@ optimize_hyperparameters <- function(m, max_lag, ars,
       function(fold) {
         list(
           train_indices = fold$train_indices,
-          val_indices = fold$val_indices
+          val_indices = fold$val_indices,
+          val_assigned_indices = fold$val_assigned_indices,
+          counts = fold$counts
         )
       }
     )
@@ -992,69 +1067,9 @@ optimize_dvec <- function(
   d_v_diff, remove_na_rows,
   verbose, n_cores
 ) {
-  ## FIXME: currently, the validation design mats also make use of
-  ## lagged target values as additional covariates. this is wrong.
-  ## we validate using the beta parameters, not the full fitted
-  ## b parameters. fix this without creating data leakage.
-
-  ## build entire design matrix using all data which will later
-  ## be split into train/val splits. force remove_na_rows = FALSE
-  ## so that the rows of both matrices align exactly
-  design_mat_full_ar <- get_design_matrix(
-    x, y, first_day_index = 1, m = m,
-    max_lag = max_lag, ars = ars, remove_na_rows = FALSE
+  train_val_splits <- build_model_cv_folds(
+    x, y, m, max_lag, ars, datasplit, k_folds_for_cv, remove_na_rows
   )
-  design_mat_full_no_ar <- get_design_matrix(
-    x, y, first_day_index = 1, m = m,
-    max_lag = max_lag, ars = 0, remove_na_rows = FALSE
-  )
-  n_eligible_rows <- nrow(design_mat_full_ar$design_matrix)
-  stopifnot(n_eligible_rows == nrow(design_mat_full_no_ar$design_matrix))
-
-  ## partition out training/validation split(s)
-  if (is.null(datasplit)) {
-    k_folds_for_cv <- 1
-    train_val_splits <- list(
-      list(
-        train_mat = design_mat_full_ar$design_matrix,
-        train_y = design_mat_full_ar$y_trunc,
-        val_mat = design_mat_full_no_ar$design_matrix,
-        val_y_trunc = design_mat_full_no_ar$y_trunc,
-        train_indices = seq_len(n_eligible_rows),
-        val_indices = seq_len(n_eligible_rows)
-      )
-    )
-  } else {
-    ## precompute all training/validation data pairs
-    default_val_starts <- floor(seq(from = 1 - datasplit[2], to = 0, by = -datasplit[2]) * n_eligible_rows)                 ## nolint
-    val_length_d <- floor(datasplit[2] * n_eligible_rows)
-    train_length_d <- n_eligible_rows - val_length_d
-    train_val_splits <- lapply(
-      seq_len(k_folds_for_cv),
-      function(fold_index) {
-        if (fold_index <= length(default_val_starts)) {
-          val_start <- default_val_starts[fold_index]
-        } else {
-          val_start <- floor(runif(1, min = 0, max = 1) * n_eligible_rows)                                                    ## nolint
-        }
-        val_end <- val_start + val_length_d - 1
-        val_indexes <- ((seq(from = val_start, to = val_end, by = 1) - 1) %% n_eligible_rows) + 1                             ## nolint
-
-        train_start <- val_end + 1
-        train_end <- train_start + train_length_d - 1
-        train_indexes <- ((seq(from = train_start, to = train_end, by = 1) - 1) %% n_eligible_rows) + 1                       ## nolint
-
-        list(
-          train_mat = design_mat_full_ar$design_matrix[train_indexes, , drop = FALSE],                                        ## nolint
-          train_y = design_mat_full_ar$y_trunc[train_indexes],
-          val_mat = design_mat_full_no_ar$design_matrix[val_indexes, , drop = FALSE],                                         ## nolint
-          val_y_trunc = design_mat_full_no_ar$y_trunc[val_indexes],
-          train_indices = train_indexes,
-          val_indices = val_indexes
-        )
-      }
-    )
-  }
 
   ## build our regularization matrices & precompute penalty cross products
   ## with no sparsity constraints. we can later subset these to solve for
@@ -1146,8 +1161,8 @@ optimize_dvec <- function(
   train_val_splits <- lapply(train_val_splits, function(fold) {
     lhs <- fold$xtx + penalty_term
 
-    fit <- numeric(ncol(design_mat_full_ar$design_matrix))
-    fit <- Matrix::solve(lhs, fold$xty)
+    fit <- numeric(ncol(train_val_splits[[1L]]$train_mat))
+    fit <- as.numeric(Matrix::solve(lhs, fold$xty))
 
     if (ars > 0) {
       fit <- get_beta_from_b_safely(fit,
@@ -1174,51 +1189,50 @@ optimize_dvec <- function(
       ## evaluate this hyperparameter pair across all folds
       fold_fits <- lapply(train_val_splits, function(fold) {
 
-        ## calculate a delta vector from the provided q_ and the in-fold group
-        ## measures that were precalculated
-        dvec_ <- calculate_dvec_from_q(fold$init_gp_norms, q_)
+        tryCatch({
+          ## calculate a delta vector from the provided q_ and the in-fold group
+          ## measures that were precalculated
+          dvec_ <- calculate_dvec_from_q(fold$init_gp_norms, q_)
 
-        ## calculate the number of non-zero parameters that the constructed
-        ## delta vector permits
-        ## FIXME: see if there is a better way to quantify the DoF of this fit
-        n_params <- sum(dvec_)
+          ## calculate the number of non-zero parameters that the constructed
+          ## delta vector permits
+          n_params <- sum(dvec_)
 
-        ## calculate sparsity mask
-        keep_coef <- c(
-          unlist(Map(
-            function(i, d) (i - 1L) * (max_lag + ars) + seq_len(d + ars),
-            seq_along(dvec_), dvec_
-          )),
-          (m + 1L) * (max_lag + ars) + seq_len(ars)
-        )
+          ## calculate sparsity mask
+          keep_coef <- get_keep_coef(
+            dvec = dvec_,
+            m = m, max_lag = max_lag,
+            ars = ars
+          )
 
-        ## mask the penalty term using the sparsity mask
-        penalty_term_ <- penalty_term[keep_coef, keep_coef, drop = FALSE]
+          ## mask the penalty term using the sparsity mask
+          penalty_term_ <- penalty_term[keep_coef, keep_coef, drop = FALSE]
 
-        ## mask the data-dependent terms using the sparsity mask
-        xtx_ <- fold$xtx[keep_coef, keep_coef, drop = FALSE]
-        xty_ <- fold$xty[keep_coef, , drop = FALSE]
+          ## mask the data-dependent terms using the sparsity mask
+          xtx_ <- fold$xtx[keep_coef, keep_coef, drop = FALSE]
+          xty_ <- fold$xty[keep_coef, , drop = FALSE]
 
-        ## solve the sparse linear regression
-        lhs <- xtx_ + penalty_term_
+          ## solve the sparse linear regression
+          lhs <- xtx_ + penalty_term_
 
-        fit <- numeric(ncol(design_mat_full_ar$design_matrix))
-        fit[keep_coef] <- Matrix::solve(lhs, xty_)
+          fit <- numeric(ncol(train_val_splits[[1L]]$train_mat))
+          fit[keep_coef] <- Matrix::solve(lhs, xty_)
 
-        ## retrieve the beta coefficients from the linear regression solution
-        if (ars > 0) {
-          fit <- get_beta_from_b_safely(fit,
-                                        m = m,
-                                        max_lag = max_lag,
-                                        ars = ars,
-                                        dvec = dvec_)
-        }
+          ## retrieve the beta coefficients from the linear regression solution
+          if (ars > 0) {
+            fit <- get_beta_from_b_safely(fit,
+                                          m = m,
+                                          max_lag = max_lag,
+                                          ars = ars,
+                                          dvec = dvec_)
+          }
 
-        ## score the beta coefficients against the validation set for this fold
-        pred_y <- as.numeric(fold$val_mat %*% fit)
-        r2 <- 1 - sum((pred_y - fold$val_y_trunc)^2) / fold$val_tss
+          ## score the beta coeffs against the validation set for this fold
+          pred_y <- as.numeric(fold$val_mat %*% fit)
+          r2 <- 1 - sum((pred_y - fold$val_y_trunc)^2) / fold$val_tss
 
-        list(r2 = r2, n_params = n_params)
+          list(r2 = r2, n_params = n_params)
+        }, error = function(e) list(r2 = NA_real_, n_params = NA_real_))
       })
 
       fold_r2s <- vapply(fold_fits, function(x) x[["r2"]], numeric(1))
@@ -1245,7 +1259,7 @@ optimize_dvec <- function(
         se = se_r2
       )
     }, error = function(e) {
-      warning(paste0("score_q failed with q = ", q_, "\n"))
+      warning(paste0("score_q failed with q = ", q_, ": ", conditionMessage(e), "\n"))                                                          ## nolint
       list(
         np = NA_real_,
         r2 = NA_real_,
@@ -1258,8 +1272,8 @@ optimize_dvec <- function(
   get_elbow_index <- function(p, e, smooth_e) {
     df <- data.frame(orig_idx = seq_along(p), x = p, y = e)
     df <- df[is.finite(df$x) & is.finite(df$y), , drop = FALSE]
+    df <- df[order(df$x, df$y), ]
     df <- df[!duplicated(df$x), , drop = FALSE]
-    df <- df[order(df$x), ]
 
     ## check that we still have enough data to do an elbow check. if not just
     ## return the best scoring model (highest e)
@@ -1277,7 +1291,7 @@ optimize_dvec <- function(
           loess(y ~ x, data = df, span = 0.05, degree = 1)                                                                                      ## nolint
         )
       }, error = function(e) {
-        cat("error (", print(e), ")", "during LOESS smoothing in optimize_dvec. defaulting to the use of the unsmoothed curve.")                ## nolint
+        cat("error during LOESS smoothing in optimize_dvec. defaulting to the use of the unsmoothed curve.")                                    ## nolint
         df$y
       })
     } else {
@@ -1317,12 +1331,20 @@ optimize_dvec <- function(
       ## monotonicity. if we are using a k-folds structure (i.e. datasplit is
       ## not NULL), then we should smooth our validation error curve
       best_q_index <- get_elbow_index(
-        p = np,   ## FIXME: consider using q for this instead of np as the q values are unique                                                  ## nolint
+        p = np,
         e = ve,
         smooth_e = !is.null(datasplit)
       )
       qs[best_q_index]
     } else if (q_sel_method == "standard_err") {
+      ## we use a standard error that assumes independent folds; warn user if
+      ##  this is not true as this may make our selection rule overly flexible
+      if (k_folds_for_cv * datasplit[2] > 1) warning(paste0(
+        "optimize_dvec is using the standard error selection method",
+        " which assumes independent folds, but with k = ", k_folds_for_cv,
+        " and val_frac = ", datasplit[2], "this assumption does not hold."
+      ))
+
       ## we want to use the sparsest model (the model with the highest q) that
       ## acheived validation error within 1 standard error of our best observed
       ## validation error
@@ -1342,6 +1364,7 @@ optimize_dvec <- function(
 
       ## as with hyperparameter selection, if standard error is not available
       ## for the best fit, just allow up to a 0.01 reduction in R2
+      if (!is.finite(best_se)) warning("standard error for delta sel is NA, defaulting to 0.01...")                                             ## nolint
       if (!is.finite(best_se)) best_se <- 0.01
 
       min_acceptable_ve <- best_ve - best_se
@@ -1460,7 +1483,9 @@ optimize_dvec <- function(
       function(fold) {
         list(
           train_indices = fold$train_indices,
-          val_indices = fold$val_indices
+          val_indices = fold$val_indices,
+          val_assigned_indices = fold$val_assigned_indices,
+          counts = fold$counts
         )
       }
     )
@@ -1476,6 +1501,8 @@ optimize_dvec <- function(
 ## the B(s, t) parameters estimated by the first model with sufficiently white
 ## residuals
 #' TODO: document this
+#' TODO: add incremental saving code so that a single error doesn't nuke an
+#' entire fitting attempt
 hflmds <- function(x, y, center = FALSE, verbose = TRUE,
                    ar_lim_stat = 0.05, ar_lim_practical = 0.15, max_ar_to_check = 10,                                                           ## nolint
                    mode = "inferential",
@@ -1505,10 +1532,9 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
     if (neff < 2L) stop("Residual whiteness: fewer than two finite residuals.")
     finite_residuals <- residuals[observed]
     if (all(finite_residuals == finite_residuals[1L])) {
-      print("Residual whiteness is undefined: residuals have zero variation.")
-      return(TRUE)
+      stop("Residual whiteness is undefined: residuals have zero variation.")
     }
-    h <- min(as.integer(10 * log10(n)), n - 1L)
+    h <- min(as.integer(log10(n)), n - 1L)
 
     ## Conservative support guard, not a statistical power guarantee:
     ## require more observed pairs per lag than fitted PACF parameters.
@@ -1629,8 +1655,7 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
         residual_whiteness(mod_i$b_residuals)
       }, error = function(e) {
         cat("Error (below) encountered while checking residual whiteness...\n")
-        print(e)
-        stop()
+        stop(e)
       }
     )
     if (length(residuals_whitened) != 1L ||
@@ -1673,62 +1698,47 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
   )
 
   ## calculate additional goodness of fit metrics for centered models
+
+  ## synthetic raw data (we do not want to assume stationary climatology as this would be an unfair handicap                                    ## nolint
+  ## on the centered model. as such, we calculate x anomalies by subtracting the TRAINING set mean. this way,                                   ## nolint
+  ## if the test set is wetter, on average, than the training set, the model is not left blind to this change.                                  ## nolint
+  ## to generate a realistic streamflow time series, we add back the training set mean from y after generating                                  ## nolint
+  ## our prediction using these faux-anomalies in x
+  ## compare: (B %*% (x_test - mean(x_train))) + mean(y_train)                                                                                  ## nolint
+  ## to:      y_test
+
+  ## true anomaly-only prediction (how well does our model map excursions from the (test set) mean in rainfall                                  ## nolint
+  ## to excursions from the (test set) mean in streamflow?
+  ## compare (B %*% (x_test - mean(x_test)))                                                                                                    ## nolint
+  ## to      y_test - mean(y_test)
   if (center) {
-    ## pad the test sets to be a length a multiple of m + 1
-    pad_length_test <- (m + 1) - (length(x_test) %% (m + 1))
-    x_test_pad <- c(x_test, rep(NA, pad_length_test))
-    y_test_pad <- c(y_test, rep(NA, pad_length_test))
 
-    ## calculate the test set anomalies and seasonal signals
-    ## NOTE: the first day of the seasonal signal is the first day of the
-    ## test series
-    x_test_m <- matrix(x_test_pad, ncol = m + 1, byrow = TRUE)
-    y_test_m <- matrix(y_test_pad, ncol = m + 1, byrow = TRUE)
-    x_test_signal <- colMeans(x_test_m, na.rm = TRUE)
-    y_test_signal <- colMeans(y_test_m, na.rm = TRUE)
-    x_test_anomalies <- as.numeric(t(sweep(x_test_m, 2, x_test_signal, "-")))[seq_along(x_test)]                                                ## nolint
-    y_test_anomalies <- as.numeric(t(sweep(y_test_m, 2, y_test_signal, "-")))[seq_along(y_test)]                                                ## nolint
+    ## return a vector of the same length as the input vector where each
+    ## entry is the seasonal signal on the same cycle index as the entry
+    ## in the same index in the original vector. for example, if the input
+    ## vector is length (m + 1) exactly, this will just return the input
+    ## vector unchanged. if the input is lengt h 2(m + 1), it will return
+    ## two sequential copies of the same vector which contains - for example
+    ## - the average of element [1] and [m + 2] at index [1]
+    calculate_seasonal_signal <- function(timeseries_vec, indices = NULL) {
+      ## pad vector to have length a multiple of (m + 1) using NAs as to
+      ## not affect mean calculations
+      pad_length <- (-length(timeseries_vec)) %% (m + 1)
+      vec_ <- c(timeseries_vec, rep(NA, pad_length))
 
-    ## calculate the training set y signal for synthetic score calculations
-    pad_length_train <- (m + 1) - (length(x_train) %% (m + 1))
-    y_train_pad <- c(y_train, rep(NA, pad_length_train))
-    y_train_m <- matrix(y_train_pad, ncol = m + 1, byrow = TRUE)
-    y_train_signal <- colMeans(y_train_m, na.rm = TRUE)
+      ## form vector into a matrix with (m + 1) columns such that each row
+      ## is one cycle worth of observations
+      vec_m <- matrix(vec_, ncol = (m + 1), byrow = TRUE)
 
-    ## calculate the anomaly-only y_hat using ONLY the beta parameters
-    ## note: we forcibly keep na rows here as we need full visibility for
-    ## our later use of the anomalies for the creation of a synthetic raw
-    ## y_hat. we simply remove non-finite pairs (y_hat[i], y_true[i]) before
-    ## calculating any GOF measures
-    anomaly_prediction <- calculate_yhat(
-      bvec = mod_i$pred_beta,
-      x = x_test_anomalies,
-      y = y_test_anomalies,
-      first_day_index = first_day_test,
-      m = m, max_lag = max_lag, ars = 0,
-      remove_na_rows = FALSE
-    )
-    y_hat_anomalies <- anomaly_prediction$y_hat
-    y_true_anomalies <- anomaly_prediction$y_true
+      ## calculate mean across all replicates for each cycle index
+      short_signal <- colMeans(vec_m, na.rm = TRUE)
 
-    ## create a synthetic y_hat by adding the seasonal mean (estimated from
-    ## only the training streamflow data) back to the predicted anomalies
-    synthetic_climatology <- y_train_signal[
-      (((seq_along(y_true_anomalies) + (max_lag - 1)) - 1) %% (m + 1)) + 1
-    ]
-    y_hat_synthetic <- synthetic_climatology + y_hat_anomalies
+      ## expand the signal to have the same length as the original vector
+      if (is.null(indices)) indices <- ((seq_along(timeseries_vec) - 1) %% (m + 1)) + 1                                                         ## nolint                
+      signal <- short_signal[indices]
 
-    ## trim y_test
-    y_true_synthetic <- y_test[seq.int(max_lag, length(y_test))]
-
-    ## remove any NA pairs from both sets (synthetic and raw) and ensure format
-    ## is numeric
-    keep_synthetic <- is.finite(y_true_synthetic) & is.finite(y_hat_synthetic)
-    y_true_synthetic <- y_true_synthetic[keep_synthetic]
-    y_hat_synthetic <- y_hat_synthetic[keep_synthetic]
-    keep_anomalies <- is.finite(y_true_anomalies) & is.finite(y_hat_anomalies)
-    y_true_anomalies <- y_true_anomalies[keep_anomalies]
-    y_hat_anomalies <- y_hat_anomalies[keep_anomalies]
+      signal
+    }
 
     ## define helper for R2
     calculate_r2_metric <- function(sim, obs) {
@@ -1737,21 +1747,142 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
       1 - ((sum((sim - obs) ** 2)) / (sum((obs - mean(obs)) ** 2)))
     }
 
-    ## calculate GOF measures
-    anom_only_kge <- hydroGOF::KGE(
-      sim = as.numeric(y_hat_anomalies),
-      obs = as.numeric(y_true_anomalies)
+    ## do synthetic comparison
+    ## note that we need to trim max_lag - 1 entries off of all y
+    ## components to match the length of the predicted anomalies
+    synth_pred_info <- calculate_yhat(
+      bvec = mod_i$pred_beta,
+      m = m, max_lag = max_lag,
+      ars = 0,
+      x = x_test - calculate_seasonal_signal(
+        timeseries_vec = x_train,
+        indices = ((seq_along(x_test) - 1 + first_day_test - 1) %% (m + 1)) + 1
+      ),
+      y = y_test,
+      first_day_index = first_day_test,
+      remove_na_rows = FALSE
     )
-    anom_only_r2 <- calculate_r2_metric(
-      sim = y_hat_anomalies, obs = y_true_anomalies
-    )
+    synth_anomalies <- synth_pred_info$y_hat
+    synth_climatology <- tail(calculate_seasonal_signal(
+      timeseries_vec = y_train,
+      indices = ((seq_along(y_test) - 1) %% (m + 1)) + 1
+    ), -(max_lag - 1))
+    synth_prediction <- synth_anomalies + synth_climatology
+    synth_ground_truth <- synth_pred_info$y_true
+    ## post-hoc NA filtering to ensure alignment
+    keep_synth <- is.finite(synth_prediction) & is.finite(synth_ground_truth)
+    synth_prediction <- synth_prediction[keep_synth]
+    synth_ground_truth <- synth_ground_truth[keep_synth]
+    ## score calculation
     synthetic_kge <- hydroGOF::KGE(
-      sim = as.numeric(y_hat_synthetic),
-      obs = as.numeric(y_true_synthetic)
+      sim = as.numeric(synth_prediction),
+      obs = as.numeric(synth_ground_truth)
     )
     synthetic_r2 <- calculate_r2_metric(
-      sim = y_hat_synthetic, obs = y_true_synthetic
+      sim = synth_prediction, obs = synth_ground_truth
     )
+
+    ## do anomaly only prediction
+    ## note that, as above, we need to trim max_lag - 1 entries off
+    ## of all y components to match the length of the predicted anomalies
+    anom_pred_info <- calculate_yhat(
+      bvec = mod_i$pred_beta,
+      m = m, max_lag = max_lag,
+      ars = 0,
+      x = x_test - calculate_seasonal_signal(
+        timeseries_vec = x_test
+      ),
+      y = y_test - calculate_seasonal_signal(
+        timeseries_vec = y_test
+      ),
+      first_day_index = first_day_test,
+      remove_na_rows = FALSE
+    )
+    anom_prediction <- anom_pred_info$y_hat
+    anom_ground_truth <- anom_pred_info$y_true
+    ## post-hoc NA filtering to ensure alignment
+    keep_anom <- is.finite(anom_prediction) & is.finite(anom_ground_truth)
+    anom_prediction <- anom_prediction[keep_anom]
+    anom_ground_truth <- anom_ground_truth[keep_anom]
+    ## score calculation
+    anom_only_kge <- hydroGOF::KGE(
+      sim = as.numeric(anom_prediction),
+      obs = as.numeric(anom_ground_truth)
+    )
+    anom_only_r2 <- calculate_r2_metric(
+      sim = anom_prediction, obs = anom_ground_truth
+    )
+
+
+
+    # ## pad the test sets to be a length a multiple of m + 1
+    # pad_length_test <- (-length(x_test)) %% (m + 1)
+    # x_test_pad <- c(x_test, rep(NA, pad_length_test))
+    # y_test_pad <- c(y_test, rep(NA, pad_length_test))
+
+    # ## calculate the test set anomalies and seasonal signals
+    # ## NOTE: the first day of the seasonal signal is the first day of the
+    # ## test series
+    # x_test_m <- matrix(x_test_pad, ncol = m + 1, byrow = TRUE)
+    # y_test_m <- matrix(y_test_pad, ncol = m + 1, byrow = TRUE)
+    # x_test_signal <- colMeans(x_test_m, na.rm = TRUE)
+    # y_test_signal <- colMeans(y_test_m, na.rm = TRUE)
+    # x_test_anomalies_actual <- as.numeric(t(sweep(x_test_m, 2, x_test_signal, "-")))[seq_along(x_test)]                                         ## nolint
+    # x_test_anomalies_actual <- as.numeric(t(sweep(x_test_m, 2, x_test_signal, "-")))[seq_along(x_test)]                                         ## nolint
+    # y_test_anomalies <- as.numeric(t(sweep(y_test_m, 2, y_test_signal, "-")))[seq_along(y_test)]                                                ## nolint
+
+    # ## calculate the training set y signal for synthetic score calculations
+    # pad_length_train <- (-length(x_train)) %% (m + 1)
+    # y_train_pad <- c(y_train, rep(NA, pad_length_train))
+    # y_train_m <- matrix(y_train_pad, ncol = m + 1, byrow = TRUE)
+    # y_train_signal <- colMeans(y_train_m, na.rm = TRUE)
+
+    # ## calculate the anomaly-only y_hat using ONLY the beta parameters
+    # ## note: we forcibly keep na rows here as we need full visibility for
+    # ## our later use of the anomalies for the creation of a synthetic raw
+    # ## y_hat. we simply remove non-finite pairs (y_hat[i], y_true[i]) before
+    # ## calculating any GOF measures
+    # anomaly_prediction <- calculate_yhat(
+    #   bvec = mod_i$pred_beta,
+    #   x = x_test_anomalies,
+    #   y = y_test_anomalies,
+    #   first_day_index = first_day_test,
+    #   m = m, max_lag = max_lag, ars = 0,
+    #   remove_na_rows = FALSE
+    # )
+    # y_hat_anomalies <- anomaly_prediction$y_hat
+    # y_true_anomalies <- anomaly_prediction$y_true
+
+    # ## create a synthetic y_hat by adding the seasonal mean (estimated from
+    # ## only the training streamflow data) back to the predicted anomalies
+    # synthetic_climatology <- y_train_signal[
+    #   (((seq_along(y_true_anomalies) + (max_lag - 1)) - 1) %% (m + 1)) + 1
+    # ]
+    # y_hat_synthetic <- synthetic_climatology + y_hat_anomalies
+
+    # ## trim y_test
+    # y_true_synthetic <- y_test[seq.int(max_lag, length(y_test))]
+
+    # ## remove any NA pairs from both sets (synthetic and raw) and ensure format
+    # ## is numeric
+    # keep_synthetic <- is.finite(y_true_synthetic) & is.finite(y_hat_synthetic)
+    # y_true_synthetic <- y_true_synthetic[keep_synthetic]
+    # y_hat_synthetic <- y_hat_synthetic[keep_synthetic]
+    # keep_anomalies <- is.finite(y_true_anomalies) & is.finite(y_hat_anomalies)
+    # y_true_anomalies <- y_true_anomalies[keep_anomalies]
+    # y_hat_anomalies <- y_hat_anomalies[keep_anomalies]
+
+
+
+    # ## calculate GOF measures
+    # anom_only_kge <- hydroGOF::KGE(
+    #   sim = as.numeric(y_hat_anomalies),
+    #   obs = as.numeric(y_true_anomalies)
+    # )
+    # anom_only_r2 <- calculate_r2_metric(
+    #   sim = y_hat_anomalies, obs = y_true_anomalies
+    # )
+
   } else {
     anom_only_kge <- NA_real_
     synthetic_kge <- NA_real_

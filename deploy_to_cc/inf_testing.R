@@ -1,4 +1,4 @@
-source("./hflmds.R")
+source("../model code/hflmds.R")
 load("./gc_index.rda")
 
 args <- commandArgs(trailingOnly = TRUE)
