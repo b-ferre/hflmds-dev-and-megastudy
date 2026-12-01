@@ -205,6 +205,10 @@ plot_beta_lp <- function(
 #' out the useful part of the color scale (set to 0 to disable clamping)
 #' @param mark_best if TRUE, mark the best-scoring hyperparameter candidate with
 #' a "+" when it differs from the selected one
+#' @param hp_zoom_points only used when the hp pseudoprior was active: which
+#' candidates the second (rescaled) hp scatterplot shows. "acceptable" (default)
+#' = the candidates within tolerance of the best (the pool the pseudoprior
+#' chooses from); "gp" = only the candidates added by the GP stage
 #' @param m,max_lag override the cycle length - 1 / lag count. By default they
 #' are inferred from length(final_dvec) = m + 1 and
 #' length(pred_beta) = (m + 1) * max_lag
@@ -216,10 +220,11 @@ plot_beta_lp <- function(
 #' separately. Default calls plot_beta_lp(); pass your own if needed
 #' @return (invisibly) the output file path
 plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
-                              page_width = 16, page_height = 11,
+                              page_width = 20, page_height = 11,
                               max_folds_shown = 10L,
                               hp_color_floor_quantile = 0.10,
                               mark_best = TRUE,
+                              hp_zoom_points = c("acceptable", "gp"),
                               m = NULL, max_lag = NULL,
                               beta_plot_fun = .trace_beta_plot) {
 
@@ -227,6 +232,7 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
     stop("plot_hflmds_trace needs the lattice package.")
   }
   stopifnot(is.list(model), is.character(title), length(title) == 1L)
+  hp_zoom_points <- match.arg(hp_zoom_points)
 
   ## ----------------------- pull out the final inner fit --------------------
   fit_name <- as.character(model$pred_ars)
@@ -278,7 +284,7 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
   .trace_page(title, "1. Initial hyperparameter search (no sparsity constraint)",
               subtitle, function() {
     .trace_hp_page(hp1, "Initial hyperparameter search", hp_color_floor_quantile,
-                   mark_best)
+                   mark_best, hp_zoom_points)
   })
 
   ## ============================= PAGE 2 ====================================
@@ -291,7 +297,7 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
               "3. Final hyperparameter search (using the optimized dvec)",
               subtitle, function() {
     .trace_hp_page(hp2, "Final hyperparameter search", hp_color_floor_quantile,
-                   mark_best)
+                   mark_best, hp_zoom_points)
   })
 
   ## ============================= PAGE 4 ====================================
@@ -375,34 +381,86 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
 ## hyperparameter pages
 ###############################################################################
 
-.trace_hp_page <- function(info, name, floor_q, mark_best) {
+.trace_hp_page <- function(info, name, floor_q, mark_best, zoom_points) {
   sel <- info$selection
   df <- info$search_dataframe
   stopifnot(nrow(df) == length(sel$acceptable))
+  use_prior <- identical(sel$method, "pseudoprior")
+  n_cells <- info$n_grid^2
 
+  ## with the pseudoprior active the page gets two scatterplots (all candidates
+  ## with the in-tolerance pool enlarged, then a rescaled view of the pool)
+  widths <- if (use_prior) c(1.6, 1.6, 1) else c(2.4, 1)
+  text_col <- length(widths)
   grid::pushViewport(grid::viewport(layout = grid::grid.layout(
-    1, 2, widths = grid::unit(c(2.4, 1), "null"))))
-  .trace_draw_in(.trace_hp_scatter(info, name, floor_q, mark_best), 1, 1)
+    1, length(widths), widths = grid::unit(widths, "null"))))
+
+  pool <- which(sel$acceptable & is.finite(df[[3]]))
+  pool_lines <- NULL
+  if (use_prior) {
+    .trace_draw_in(
+      .trace_hp_scatter(info, name, floor_q, mark_best, rows = NULL,
+                        note = "all candidates", enlarge_acc = TRUE,
+                        show_pool_box = TRUE),
+      1, 1)
+
+    zoom_rows <- if (identical(zoom_points, "gp")) {
+      seq_len(nrow(df))[seq_len(nrow(df)) > n_cells]
+    } else {
+      pool
+    }
+    zoom_note <- if (identical(zoom_points, "gp")) {
+      "rescaled: GP-added candidates only"
+    } else {
+      "rescaled: candidates within tolerance only"
+    }
+    ## width of the in-tolerance pool along each axis: the pseudoprior scales
+    ## BOTH axes by the larger of the two when measuring "regularization
+    ## strength", so the ratio of these widths matters
+    if (length(pool) > 0L) {
+      wh <- diff(range(df[[1]][pool])); wv <- diff(range(df[[2]][pool]))
+      zoom_foot <- sprintf(
+        "in-tolerance pool width: w_h %.2f, w_v %.2f (searched: w_h %.2f, w_v %.2f)",
+        wh, wv, diff(range(df[[1]])), diff(range(df[[2]])))
+      pool_lines <- c(
+        "In-tolerance pool",
+        sprintf("  width in log(w_h): %.2f", wh),
+        sprintf("  width in log(w_v): %.2f", wv),
+        sprintf("  scale used: %.2f (larger width)", max(wh, wv)),
+        sprintf("  searched widths: %.1f / %.1f", diff(range(df[[1]])),
+                diff(range(df[[2]]))),
+        "")
+    } else {
+      zoom_foot <- NULL
+    }
+    .trace_draw_in(
+      .trace_hp_scatter(info, name, floor_q, mark_best, rows = zoom_rows,
+                        note = zoom_note, enlarge_acc = FALSE,
+                        show_pool_box = FALSE, footnote = zoom_foot),
+      1, 2)
+  } else {
+    .trace_draw_in(.trace_hp_scatter(info, name, floor_q, mark_best), 1, 1)
+  }
 
   ## ---- text summary in the right-hand column ----
   r2 <- df[[3]]; se <- df[[4]]
   i_sel <- sel$selected_idx; i_best <- sel$best_idx
-  n_cells <- info$n_grid^2
   n_gp <- nrow(df) - n_cells
-  fmt <- function(v, d = 4) if (is.finite(v)) formatC(v, format = "f", digits = d) else "NA"
+  fmt <- function(v, d = 4) if (length(v) == 1L && is.finite(v)) formatC(v, format = "f", digits = d) else "NA"
   lines <- c(
     paste0("Selection rule: ", .trace_hp_rule_label(sel)),
     "",
     sprintf("candidates: %d grid + %d GP-added", n_cells, n_gp),
     sprintf("failed candidates: %d", sum(!is.finite(r2))),
     sprintf("best mean val R2: %s (SE %s)", fmt(r2[i_best]), fmt(se[i_best])),
-    if (sel$method == "pseudoprior") {
+    if (use_prior) {
       c(sprintf("tolerance used: %s%s", fmt(sel$tolerance),
                 if (isTRUE(sel$tolerance_is_fallback)) " (0.01 fallback; no SE)" else " (1 SE)"),
         sprintf("candidates within tolerance: %d of %d finite",
                 sum(sel$acceptable), sum(is.finite(r2))))
     },
     "",
+    pool_lines,
     sprintf("SELECTED:  log(w_h) = %s,  log(w_v) = %s",
             fmt(df[[1]][i_sel], 2), fmt(df[[2]][i_sel], 2)),
     sprintf("           mean val R2 = %s (SE %s)", fmt(r2[i_sel]), fmt(se[i_sel])),
@@ -413,11 +471,14 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
     "  x           : failed fit",
     "  squares     : initial grid candidates",
     "  circles     : GP-added candidates",
-    if (sel$method == "pseudoprior") "  gray veil   : outside tolerance (not eligible)",
-    "Color = mean validation R2 (clamped below at a low quantile)"
+    if (use_prior) "  gray, small : outside tolerance (not eligible)",
+    if (use_prior) "  large       : within tolerance (left plot)",
+    if (use_prior) "  dashed box  : extent of the in-tolerance pool",
+    "Color = mean validation R2 (clamped below at a low quantile;",
+    "each plot has its own color scale)"
   )
   lines <- unlist(lines)
-  grid::pushViewport(grid::viewport(layout.pos.row = 1, layout.pos.col = 2))
+  grid::pushViewport(grid::viewport(layout.pos.row = 1, layout.pos.col = text_col))
   grid::grid.text(lines, x = 0.04, y = grid::unit(0.97, "npc") -
                     grid::unit(seq_along(lines) * 1.35, "lines"),
                   just = c("left", "top"),
@@ -433,13 +494,31 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
   }
 }
 
-.trace_hp_scatter <- function(info, name, floor_q, mark_best) {
+## colour-coded scatter of the hyperparameter candidates.
+## rows: which rows of search_dataframe to display (NULL = all); the colour
+##   scale and the axes are fitted to the displayed rows only
+## enlarge_acc: (pseudoprior) draw in-tolerance candidates larger than the rest
+## show_pool_box: draw a dashed box around the extent of the in-tolerance pool
+.trace_hp_scatter <- function(info, name, floor_q, mark_best,
+                              rows = NULL, note = NULL, enlarge_acc = FALSE,
+                              show_pool_box = FALSE, footnote = NULL) {
   sel <- info$selection
   df <- info$search_dataframe
   names(df)[1:4] <- c("w_h", "w_v", "r2", "se")
   n_cells <- info$n_grid^2
   df$acc <- sel$acceptable
   df$is_grid <- seq_len(nrow(df)) <= n_cells
+  df$row <- seq_len(nrow(df))
+  full <- df
+  zoomed <- !is.null(rows)
+  if (zoomed) df <- df[df$row %in% rows, , drop = FALSE]
+
+  if (!any(is.finite(df$r2))) {
+    return(grid::textGrob(
+      paste0(name, if (!is.null(note)) paste0(" - ", note),
+             "\n(no finite candidates to show)"),
+      gp = grid::gpar(col = "gray30")))
+  }
 
   ## ---- color scale (clamped below so outliers don't dominate) ----
   fin <- df$r2[is.finite(df$r2)]
@@ -453,29 +532,49 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
   }
   df$col <- col_of(df$r2)
 
-  pad_rng <- function(v) {
+  pad_rng <- function(v, frac) {
     r <- range(v)
     d <- diff(r)
     if (d == 0) d <- 1
-    r + c(-1, 1) * 0.05 * d
+    r + c(-1, 1) * frac * d
   }
+  pad_frac <- if (zoomed) 0.12 else 0.05
 
-  show_veil <- sel$method == "pseudoprior"
+  show_veil <- identical(sel$method, "pseudoprior")
   best_idx <- sel$best_idx
   sel_idx <- sel$selected_idx
-  ## draw worst -> best so the best-scoring candidates end up on top
-  ord <- order(df$r2, na.last = FALSE)
+  best_shown <- isTRUE(mark_best) && best_idx != sel_idx && best_idx %in% df$row
+  sel_shown <- sel_idx %in% df$row
+
+  ## draw worst -> best so the best-scoring candidates end up on top (and, when
+  ## enlarging, in-tolerance candidates are drawn after the rest)
+  ord <- order(as.integer(df$acc & enlarge_acc), df$r2, na.last = FALSE)
   d <- df[ord, , drop = FALSE]
   ok <- is.finite(d$r2)
+  cex_in <- if (enlarge_acc) 2.1 else 1.3
+  cex_out <- if (enlarge_acc) 0.9 else 1.3
+  d$cex <- ifelse(d$acc, cex_in, cex_out)
+  ring_cex <- if (enlarge_acc) 3.8 else 3
 
-  main_lab <- paste0(name, "\nselection: ", .trace_hp_rule_label(sel))
+  pool <- full[full$acc & is.finite(full$r2), , drop = FALSE]
+  box_x <- box_y <- NULL
+  if (show_pool_box && nrow(pool) > 0L) {
+    bx <- range(pool$w_h); by <- range(pool$w_v)
+    bp <- 0.02 * c(max(diff(range(full$w_h)), 1e-9), max(diff(range(full$w_v)), 1e-9))
+    box_x <- c(bx[1] - bp[1], bx[2] + bp[1], bx[2] + bp[1], bx[1] - bp[1], bx[1] - bp[1])
+    box_y <- c(by[1] - bp[2], by[1] - bp[2], by[2] + bp[2], by[2] + bp[2], by[1] - bp[2])
+  }
+
+  main_lab <- paste0(name, if (!is.null(note)) paste0(": ", note),
+                     "\nselection: ", .trace_hp_rule_label(sel))
 
   lattice::xyplot(
-    w_v ~ w_h, data = df,
-    xlim = pad_rng(df$w_h), ylim = pad_rng(df$w_v),
+    w_v ~ w_h, data = d,
+    xlim = pad_rng(d$w_h, pad_frac), ylim = pad_rng(d$w_v, pad_frac),
     xlab = "log(w_h)   (day-to-day smoothing)",
     ylab = "log(w_v)   (lag-to-lag smoothing)",
     main = list(label = main_lab, cex = 0.9),
+    sub = if (!is.null(footnote)) list(label = footnote, cex = 0.7) else NULL,
     legend = list(right = list(
       fun = lattice::draw.colorkey,
       args = list(key = list(col = pal, at = at, width = 1.2,
@@ -484,16 +583,20 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
     panel = function(x, y, ...) {
       lattice::panel.grid(h = -1, v = -1, col = "gray90")
 
+      if (!is.null(box_x)) {
+        lattice::panel.lines(box_x, box_y, col = "gray20", lty = 2, lwd = 1.3)
+      }
+
       ## candidates colored by mean validation R2; squares = initial grid,
       ## circles = points added by the GP search
       g <- d[ok & d$is_grid, , drop = FALSE]
       p <- d[ok & !d$is_grid, , drop = FALSE]
       if (nrow(g) > 0L) {
-        lattice::panel.points(g$w_h, g$w_v, pch = 22, cex = 1.3, fill = g$col,
+        lattice::panel.points(g$w_h, g$w_v, pch = 22, cex = g$cex, fill = g$col,
                               col = "gray25", lwd = 0.6)
       }
       if (nrow(p) > 0L) {
-        lattice::panel.points(p$w_h, p$w_v, pch = 21, cex = 1.3, fill = p$col,
+        lattice::panel.points(p$w_h, p$w_v, pch = 21, cex = p$cex, fill = p$col,
                               col = "gray25", lwd = 0.6)
       }
 
@@ -502,12 +605,12 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
         g_out <- g[!g$acc, , drop = FALSE]
         p_out <- p[!p$acc, , drop = FALSE]
         if (nrow(g_out) > 0L) {
-          lattice::panel.points(g_out$w_h, g_out$w_v, pch = 22, cex = 1.3,
+          lattice::panel.points(g_out$w_h, g_out$w_v, pch = 22, cex = g_out$cex,
                                 fill = "gray55", col = "gray40", lwd = 0.6,
                                 alpha = 0.6)
         }
         if (nrow(p_out) > 0L) {
-          lattice::panel.points(p_out$w_h, p_out$w_v, pch = 21, cex = 1.3,
+          lattice::panel.points(p_out$w_h, p_out$w_v, pch = 21, cex = p_out$cex,
                                 fill = "gray55", col = "gray40", lwd = 0.6,
                                 alpha = 0.6)
         }
@@ -521,18 +624,20 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
       }
 
       ## best-scoring candidate, if it isn't the selected one
-      if (mark_best && best_idx != sel_idx) {
-        lattice::panel.points(df$w_h[best_idx], df$w_v[best_idx], pch = 3,
+      if (best_shown) {
+        lattice::panel.points(full$w_h[best_idx], full$w_v[best_idx], pch = 3,
                               cex = 1.8, lwd = 3, col = "white")
-        lattice::panel.points(df$w_h[best_idx], df$w_v[best_idx], pch = 3,
+        lattice::panel.points(full$w_h[best_idx], full$w_v[best_idx], pch = 3,
                               cex = 1.8, lwd = 1.5, col = "black")
       }
 
       ## selected candidate: circled (white halo + black ring for contrast)
-      lattice::panel.points(df$w_h[sel_idx], df$w_v[sel_idx], pch = 1,
-                            cex = 3, lwd = 4.5, col = "white")
-      lattice::panel.points(df$w_h[sel_idx], df$w_v[sel_idx], pch = 1,
-                            cex = 3, lwd = 2.2, col = "black")
+      if (sel_shown) {
+        lattice::panel.points(full$w_h[sel_idx], full$w_v[sel_idx], pch = 1,
+                              cex = ring_cex, lwd = 4.5, col = "white")
+        lattice::panel.points(full$w_h[sel_idx], full$w_v[sel_idx], pch = 1,
+                              cex = ring_cex, lwd = 2.2, col = "black")
+      }
     }
   )
 }
@@ -574,8 +679,12 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
 
   ## sub-title for the whole dvec panel
   sub1 <- paste0("Group norm method: ", .trace_grp_norm_label(qs$grp_norm_method))
+  n1 <- length(dv$round_1_qs)
+  n2 <- length(dv$round_2_qs)
+  has_r2 <- n2 > 0L
   sub2 <- paste0("q selection: ",
-                 .trace_q_rule_label(qs$method, qs$round_1$smoothed))
+                 .trace_q_rule_label(qs$method, qs$round_1$smoothed),
+                 if (has_r2) "   |   final q chosen from the POOLED round 1 + round 2 candidates" else "")
   fold_word <- if (is.null(qs$datasplit)) "in-sample (no holdout)" else
     sprintf("%d fold(s), validation fraction %.3f", qs$k_folds, qs$datasplit[2])
   sub3 <- paste0("Validation scheme: ", fold_word)
@@ -635,31 +744,63 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
   }
 
   ## --- last row: q-selection rounds ---
+  ## the model selects the final q from the pooled round 1 + round 2
+  ## candidates (indices run over c(round_1, round_2)); round 1's own
+  ## selection is what centred the round-2 window
+  final_sel <- if (!is.null(qs$pooled)) qs$pooled else
+    if (!is.null(qs$round_2)) qs$round_2 else qs$round_1
+  n_pool <- n1 + n2
+  aligned <- !is.null(final_sel$idx) && length(final_sel$idx) == 1L &&
+    final_sel$idx <= n_pool &&
+    (if (qs$method == "standard_err") length(final_sel$acceptable) == n_pool else
+       is.null(final_sel$smooth) || length(final_sel$smooth) == n_pool)
+  if (!aligned) {
+    stop("the final q selection in this model object is not aligned with the ",
+         "pooled round 1 + round 2 candidates (", n1, " + ", n2, "). It was ",
+         "probably produced by an older version of hflmds.R.", call. = FALSE)
+  }
+
   grid::pushViewport(grid::viewport(layout.pos.row = row_i,
     layout = grid::grid.layout(1, 2)))
-  p1 <- .trace_q_plot(dv$round_1_qs, dv$round_1_scores, qs$round_1,
-                      qs$method, "Round 1")
-  .trace_draw_in(p1, 1, 1)
-  if (is.null(qs$round_2)) {
-    .trace_text_in(
-      "No round 2 of the q search was run\n(nq2 = 0, or the round-1 q was 0).",
-      1, 2, gp = grid::gpar(cex = 1.1, col = "gray30"))
-  } else {
-    p2 <- .trace_q_plot(dv$round_2_qs, dv$round_2_scores, qs$round_2,
-                        qs$method, "Round 2")
+  if (has_r2) {
+    p1 <- .trace_q_plot(dv$round_1_qs, dv$round_1_scores, qs$round_1,
+                        qs$method, "Round 1 (its selection centres the round-2 window)")
+    .trace_draw_in(p1, 1, 1)
+    p2 <- .trace_q_plot(c(dv$round_1_qs, dv$round_2_qs),
+                        c(dv$round_1_scores, dv$round_2_scores), final_sel,
+                        qs$method, "Rounds 1 + 2 pooled (FINAL selection)",
+                        round_id = rep(c(1L, 2L), c(n1, n2)))
     .trace_draw_in(p2, 1, 2)
+  } else {
+    p1 <- .trace_q_plot(dv$round_1_qs, dv$round_1_scores, final_sel,
+                        qs$method, "q search (round 1 = final selection)")
+    .trace_draw_in(p1, 1, 1)
+    .trace_text_in(
+      paste0("No round 2 of the q search was run\n",
+             "(nq2 = 0, or the round-1 q was 0).\n",
+             "The final selection is the round-1 selection."),
+      1, 2, gp = grid::gpar(cex = 1.1, col = "gray30"))
   }
   grid::popViewport(2)
 }
 
-## scatter of q vs. mean validation R2 for one round of the q search
-.trace_q_plot <- function(q, scores, sel, method, round_label) {
+## scatter of q (or number of parameters) vs. mean validation R2 for one set of
+## q candidates. `round_id` (optional, one entry per candidate, 1 or 2) marks
+## which search round each candidate came from when rounds are pooled.
+.trace_q_plot <- function(q, scores, sel, method, round_label,
+                          round_id = NULL) {
   r2 <- vapply(scores, function(s) s[["r2"]], numeric(1))
   df <- data.frame(q = q, r2 = r2)
   fin <- is.finite(df$r2)
   qr <- diff(range(df$q[fin]))
   cap <- if (is.finite(qr) && qr > 0) 0.012 * qr else 0.01
   sel_idx <- sel$idx
+  pch_v <- if (is.null(round_id)) rep(16, nrow(df)) else c(16, 17)[round_id]
+  key <- if (is.null(round_id)) NULL else list(
+    space = "top", columns = 2,
+    points = list(pch = c(16, 17), col = "#1f4e79"),
+    text = list(c("round 1 candidates", "round 2 candidates")),
+    cex = 0.8)
 
   if (method == "standard_err") {
     thr <- sel$threshold
@@ -670,13 +811,13 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
     main_lab <- paste0(round_label, " - 1-SE rule")
     lattice::xyplot(
       r2 ~ q, data = df, xlab = "q", ylab = "mean validation R2",
-      main = list(label = main_lab, cex = 0.9), ylim = ylim,
+      main = list(label = main_lab, cex = 0.9), ylim = ylim, key = key,
       panel = function(x, y, ...) {
         ## candidates below the acceptability threshold are grayed out
-        lattice::panel.points(df$q[fin & !acc], df$r2[fin & !acc], pch = 16,
-                              cex = 0.8, col = "gray75")
-        lattice::panel.points(df$q[fin & acc], df$r2[fin & acc], pch = 16,
-                              cex = 0.8, col = "#1f4e79")
+        lattice::panel.points(df$q[fin & !acc], df$r2[fin & !acc],
+                              pch = pch_v[fin & !acc], cex = 0.8, col = "gray75")
+        lattice::panel.points(df$q[fin & acc], df$r2[fin & acc],
+                              pch = pch_v[fin & acc], cex = 0.8, col = "#1f4e79")
         ## one-sided (downward), boxplot-style whisker on the best candidate
         qb <- df$q[best_idx]; rb <- df$r2[best_idx]
         lty <- if (isTRUE(sel$tolerance_is_fallback)) 2 else 1
@@ -702,10 +843,10 @@ plot_hflmds_trace <- function(model, title, file = "hflmds_trace.pdf",
       r2 ~ np, data = df,
       xlab = "mean number of nonzero B(s, t) parameters",
       ylab = "mean validation R2",
-      main = list(label = main_lab, cex = 0.9),
+      main = list(label = main_lab, cex = 0.9), key = key,
       panel = function(x, y, ...) {
-        lattice::panel.points(df$np[fin], df$r2[fin], pch = 16, cex = 0.8,
-                              col = "#1f4e79")
+        lattice::panel.points(df$np[fin], df$r2[fin], pch = pch_v[fin],
+                              cex = 0.8, col = "#1f4e79")
         if (smooth_line) {
           ok <- is.finite(sel$smooth) & is.finite(df$np)
           o <- order(df$np[ok])

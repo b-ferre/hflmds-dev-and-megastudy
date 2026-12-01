@@ -63,8 +63,8 @@ is_stationary <- function(phi, tolerance = 1e-6) {
 #' or covariates are NA
 #'
 #' @return a list containing design_matrix, a matrix built from lagged values of
-#' x (and y if ars !=0) and masked according to dvec, and a truncated y vector
-#' such that design matrix %*% bvec ~ y
+#' x (and y if ars !=0) and a truncated y vector such that:
+#' design_matrix %*% bvec ~ y
 get_design_matrix <- function(x, y, first_day_index,
                               m, max_lag, ars,
                               remove_na_rows) {
@@ -207,7 +207,7 @@ get_regularization_mats <- function(m, max_lag, ars, d_v_diff) {
 
 ### get a fit mask from dvec ######
 ##
-## under convolution, B(s, t) != 0 implies that b(U_t, t) != 0
+## under convolution, b(k, t) == 0 whenever k > U_t
 ## where U_t = max(d_t − 1, maxᵢ(d_{t−i} + i − 1))
 ##
 ###################################
@@ -233,9 +233,10 @@ get_keep_coef <- function(dvec, m, max_lag, ars) {
 ### perform a model fit ###########
 ##
 ## find the optimal set of b coefficients that satisfy:
-## min_b (||Xb - y|| + w_h||D_h*b|| + w_v||D_v*b||)
+## min_b (||Xb - y|| + exp(w_h)||D_h*b|| + exp(w_v)||D_v*b||)
 ## where X is a design matrix built from x and dvec (and y, if
-## autocorrelated error whitening is being used)
+## autocorrelated error whitening is being used), and ||x|| denotes
+## the squared L2 norm of x
 ##
 ###################################
 #'
@@ -320,9 +321,6 @@ perform_fit <- function(m, max_lag, ars, w_h, w_v,
 #' entry in the provided x and y time series, used to order the columns of the
 #' design matrix accordingly
 #'
-#' @param dvec if provided, corresponds to the sequence of lags after which the
-#' covariate is assumed to have no effect on the target variable and zeroed out
-#'
 #' @param remove_na_rows is a boolean indicating whether any row of the design
 #' matrix/target vector with non-finite entries should be trimmed before the
 #' linear system is solved
@@ -374,9 +372,6 @@ calculate_yhat <- function(bvec, x, y,
 #' entry in the provided x and y time series, used to order the columns of the
 #' design matrix accordingly
 #'
-#' @param dvec if provided, corresponds to the sequence of lags after which the
-#' covariate is assumed to have no effect on the target variable and zeroed out
-#'
 #' @param remove_na_rows is a boolean indicating whether any row of the design
 #' matrix/target vector with non-finite entries should be trimmed before the
 #' linear system is solved
@@ -419,9 +414,6 @@ calculate_predictive_kge <- function(bvec, x, y,
 #' @param first_day_index is the day of the year index (in 1:365) of the first
 #' entry in the provided x and y time series, used to order the columns of the
 #' design matrix accordingly
-#'
-#' @param dvec if provided, corresponds to the sequence of lags after which the
-#' covariate is assumed to have no effect on the target variable and zeroed out
 #'
 #' @param remove_na_rows is a boolean indicating whether any row of the design
 #' matrix/target vector with non-finite entries should be trimmed before the
@@ -568,6 +560,8 @@ get_beta_from_b_safely <- function(bvec, m, max_lag, ars, dvec) {
     betavec[rep(seq_len(max_lag), m + 1) >
               rep(dvec, each = max_lag)] <- 0
     betavec
+  } else {
+    bvec
   }
 }
 
@@ -587,7 +581,6 @@ get_beta_from_b_safely <- function(bvec, m, max_lag, ars, dvec) {
 ## Shared chronological folds for rainfall-only validation of AR-adjusted fits.
 ## datasplit = NULL: in-sample scoring. Otherwise datasplit[2] sets the
 ## validation fraction in every split, and k sets the number of splits.
-## Validation blocks may overlap across splits; set.seed() controls extra blocks.
 ## All returned indices refer to original x/y timestamps, not matrix rows.
 build_model_cv_folds <- function(x, y, m, max_lag, ars, datasplit,
                                  k_folds_for_cv, remove_na_rows) {
@@ -713,7 +706,7 @@ build_model_cv_folds <- function(x, y, m, max_lag, ars, datasplit,
 #' to estimate standard errors for use with our final prior-informed hp
 #' selection method
 #' @param d_v_diff the degree of differences to penalize in the lag direction
-#' (1 -> first diff i.e. Ridge Reg., 2 -> second diff i.e. Tikhonov-Phillips)
+#' (1 -> first diff., 2 -> second diff i.e. Tikhonov-Phillips)
 #' @param large_hp_pseudoprior is a boolean indicating whether our final
 #' hyperparameter selection should make use of a physically informed
 #' "pseudoprior" where we select the most strongly regularized model that
@@ -797,8 +790,8 @@ optimize_hyperparameters <- function(m, max_lag, ars,
 
       ## if over 20% of splits failed, do not report erroneously
       ## high mean/erroneously low se; just return NA_real_
-      if (k_valid < floor(0.80 * length(train_val_splits))) {
-        warning("score_q encountered split where >= 20% of fits failed\n")
+      if (((k_folds_for_cv - k_valid) / k_folds_for_cv) >= 0.2) {
+        warning("score_hp encountered split where >= 20% of fits failed\n")
         return(
           list(
             r2 = NA_real_,
@@ -974,19 +967,23 @@ optimize_hyperparameters <- function(m, max_lag, ars,
     w_v_pool <- grid_cells$w_v[striking_distance_idx]
 
     ## compute relative regularization weights (w.r.t. the range of values of
-    ## w_h and w_v within the in-tolerance candidate pairs)
+    ## w_h and w_v within the in-tolerance candidate pairs; use the larger of
+    ## the two ranges so that we do not end up selecting - for example - w_v
+    ## to be -16 as opposed to 12 in order to bring w_h from 13 to 13.2 if the
+    ## search ranges are identical
     range_h <- diff(range(w_h_pool))
     range_v <- diff(range(w_v_pool))
-    scaled_w_h <- if (range_h > 0) (w_h_pool - min(w_h_pool)) / range_h else rep(0, length(w_h_pool))                                           ## nolint
-    scaled_w_v <- if (range_v > 0) (w_v_pool - min(w_v_pool)) / range_v else rep(0, length(w_v_pool))                                           ## nolint
+    range_ovr <- max(range_h, range_v)
+    scaled_w_h <- if (range_h > 0) (w_h_pool - min(w_h_pool)) / range_ovr else rep(0, length(w_h_pool))                                           ## nolint
+    scaled_w_v <- if (range_v > 0) (w_v_pool - min(w_v_pool)) / range_ovr else rep(0, length(w_v_pool))                                           ## nolint
 
     ## calculate a weighted euclidean distance from the origin of the
     ## candidate pool to serve as a measure of combined hyperparameter
     ## strength. we prioritize w_h because it is more in line with the
     ## physics of catchment hydrology to expect a large degree of day-
     ## to-day smoothing than lag-to-lag smoothing
-    weight_h <- 0.65
-    weight_v <- 0.35
+    weight_h <- 0.75
+    weight_v <- 0.25
     hp_mag <- sqrt((weight_h * scaled_w_h)^2 + (weight_v * scaled_w_v)^2)
 
     ## select the hyperparameter pair with the largest combined hyperparameter
@@ -996,6 +993,13 @@ optimize_hyperparameters <- function(m, max_lag, ars,
 
     best_w_h <- grid_cells$w_h[best_idx]
     best_w_v <- grid_cells$w_v[best_idx]
+
+    if (best_w_h == w_h_range[1] || best_w_h == w_h_range[2]) {
+      warning("maximal/minimal w_h selected; broaden search grid")
+    }
+    if (best_w_v == w_v_range[1] || best_w_v == w_v_range[2]) {
+      warning("maximal/minimal w_h selected; broaden search grid")
+    }
 
     if (verbose) {
       cat("\"1-SE\" Rule applied: Max R2 was", round(max_r2, 4),
@@ -1066,9 +1070,9 @@ optimize_hyperparameters <- function(m, max_lag, ars,
 #' @param nq1 is the number of points to sample in the first round of q opt.
 #' @param nq2 is the number of points to sample in the second round of q opt.
 #'
-#' @param grp_norm_method is a number 1-3 indicating which of the following
-#' three group norm calculation methods should be used to gauge the relative
-#' importance of the in-day "tail" beyond a certain lag index
+#' @param grp_norm_method is a number 1 or 2 indicating which group norm
+#' calculation methods should be used to gauge the relative importance of
+#' the in-day "tail" beyond a certain lag index
 #'
 #' @param datasplit is either NULL or a vector of the form (training frac,
 #' validation frac) which dictates the fractions of the total data time series
@@ -1083,7 +1087,7 @@ optimize_hyperparameters <- function(m, max_lag, ars,
 #' performed
 #'
 #' @param d_v_diff the degree of differences to penalize in the lag direction
-#' (1 -> first diff i.e. Ridge Reg., 2 -> second diff i.e. Tikhonov-Phillips)
+#' (1 -> first diff., 2 -> second diff i.e. Tikhonov-Phillips)
 #'
 #' @param verbose is a boolean dictating whether progress updates should be
 #' printed during optimization routine
@@ -1137,8 +1141,6 @@ optimize_dvec <- function(
 
       grp_norms
     } else if (grp_norm_calc_method == 2) {
-      ## FIXME: finish designing and justifying this. built it pretty
-      ## heuristically but I like how it looks on grid 5017 at the very least
       beta_mat <- matrix(beta_vec, ncol = max_lag, byrow = TRUE)
       pos_t_slice_totals <- rowSums(beta_mat * (beta_mat > 0))
 
@@ -1278,7 +1280,7 @@ optimize_dvec <- function(
 
       ## if over 20% of splits failed, do not report erroneously
       ## high mean/erroneously low se; just return NA_real_
-      if (k_valid < floor(0.80 * length(train_val_splits))) {
+      if (((k_folds_for_cv - k_valid) / k_folds_for_cv) >= 0.2) {
         warning("score_q encountered split where >= 20% of fits failed\n")
         return(
           list(
@@ -1318,7 +1320,7 @@ optimize_dvec <- function(
   get_elbow_index <- function(p, e, smooth_e) {
     df <- data.frame(orig_idx = seq_along(p), x = p, y = e)
     df <- df[is.finite(df$x) & is.finite(df$y), , drop = FALSE]
-    df <- df[order(df$x, df$y, decreasing = TRUE), ]
+    df <- df[order(df$x, -df$y), ]
     df <- df[!duplicated(df$x), , drop = FALSE]
 
     ## check that we still have enough data to do an elbow check. if not just
@@ -1337,7 +1339,7 @@ optimize_dvec <- function(
           loess(y ~ x, data = df, span = max(0.15, 15 / (nrow(df))), degree = 1)                                                                                      ## nolint
         )
       }, error = function(e) {
-        cat("error during LOESS smoothing in optimize_dvec. defaulting to the use of the unsmoothed curve.\n")                                    ## nolint
+        warning("error during LOESS smoothing in optimize_dvec. defaulting to the use of the unsmoothed curve.\n")                                    ## nolint
         df$y
       })
     } else {
@@ -1396,7 +1398,8 @@ optimize_dvec <- function(
       if (is.null(datasplit) || k_folds_for_cv < 2) {
         stop(paste0(
           "error: standard error selection method requires at least",
-          " 2 taining/validation splits. given datasplit :", datasplit,
+          " 2 training/validation splits. given datasplit :",
+          paste(datasplit, collapse = ","),
           " ; k_folds_for_cv : ", k_folds_for_cv, "\n"
         ))
       }
@@ -1463,11 +1466,6 @@ optimize_dvec <- function(
 
   ######################### FIRST ROUND OF SEARCH #############################
 
-  ## FIXME: update the bottom of this q range so that I don't run ~25% of my checks on identical models
-  ## (esp. with gp_norm_method = 2, there are a lot of gp norms equal to exactly 0, which means
-  ## that the models with anywhere from q = 0 to q = 0.3 will be identical as the quantile will
-  ## be 0)
-
   ## run first round of q search in parallel
   round_1_qs <- seq(from = q_range[1], to = q_range[2], length.out = nq1)
   round_1_scores <- parallel_lapply(seq_along(round_1_qs), function(i) {
@@ -1520,9 +1518,11 @@ optimize_dvec <- function(
     round_2_nps <- vapply(round_2_scores, function(x) x[["np"]], numeric(1))
 
   } else {
-    round_2_nps <- c()
+    round_2_qs <- c()
+    round_2_r2s <- c()
     round_2_ses <- c()
     round_2_nps <- c()
+    round_2_scores <- list()
   }
 
   ################ COMBINE SEARCH DATA AND FIND BEST Q ########################
@@ -1604,8 +1604,6 @@ optimize_dvec <- function(
 ## the B(s, t) parameters estimated by the first model with sufficiently white
 ## residuals
 #' TODO: document this
-#' TODO: add incremental saving code so that a single error doesn't nuke an
-#' entire fitting attempt
 hflmds <- function(x, y, center = FALSE, verbose = TRUE,
                    ar_lim_stat = 0.05, ar_lim_practical = 0.15, max_ar_to_check = 10,                                                           ## nolint
                    mode = "inferential",
@@ -1615,6 +1613,9 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
                    nq1 = 100, nq2 = 100, q_range = c(0, 1), k_folds_dvec = 1, grp_norm_method = 1,                                              ## nolint
                    dvec_datasplit = NULL, dvec_selection_method = "elbow",                                                                      ## nolint
                    m = 364, max_lag = 150, remove_na_rows = TRUE) {
+
+  ## set seed for reproducibility
+  set.seed(314159265)
 
   ## perform both a statistical and practical test on PACF of residuals
   ## (up to lag log_10(n)); return TRUE if either test passes
@@ -1703,11 +1704,19 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
           "  > max abs(acf) value:", max(abs(acf_vals)), "\n",
           "  > practical pass?", practical_pass, "\n",
           "  > binomial acf/pacf probs:", p_val_acf, "/", p_val_pacf, "\n",
-          "  > binomial pass:", binomial_pass)
+          "  > binomial pass:", binomial_pass, "\n\n")
     }
 
     ## Return TRUE if at least one condition is satisfied
-    practical_pass || binomial_pass
+    list(
+      prac_white = practical_pass,
+      bin_white = binomial_pass,
+      whitened = practical_pass || binomial_pass,
+      max_abs_pacf = max(abs(pacf_vals)),
+      max_abs_acf = max(abs(acf_vals)),
+      bin_pacf_prob = p_val_pacf,
+      bin_acf_prob = p_val_acf
+    )
   }
 
   ## check data validity
@@ -1753,7 +1762,7 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
                           dvec_selection_method = dvec_selection_method,
                           d_v_diff = d_v_diff, remove_na_rows = remove_na_rows,
                           verbose = verbose, n_cores = n_cores)
-    residuals_whitened <- tryCatch(
+    residuals_whiteness_info <- tryCatch(
       expr = {
         residual_whiteness(mod_i$b_residuals)
       }, error = function(e) {
@@ -1761,6 +1770,7 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
         stop(e)
       }
     )
+    residuals_whitened <- residuals_whiteness_info$whitened
     if (length(residuals_whitened) != 1L ||
           is.na(residuals_whitened)) {
       stop("Residual whiteness could not be determined.")
@@ -1820,7 +1830,7 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
     ## entry is the seasonal signal on the same cycle index as the entry
     ## in the same index in the original vector. for example, if the input
     ## vector is length (m + 1) exactly, this will just return the input
-    ## vector unchanged. if the input is lengt h 2(m + 1), it will return
+    ## vector unchanged. if the input is length 2(m + 1), it will return
     ## two sequential copies of the same vector which contains - for example
     ## - the average of element [1] and [m + 2] at index [1]
     calculate_seasonal_signal <- function(timeseries_vec, indices = NULL) {
@@ -1925,6 +1935,10 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
   list(
     pred_beta = mod_i$pred_beta,
     pred_ars = ars,
+    whiteness_stats = list(
+      whitened = residuals_whitened,
+      info = residuals_whiteness_info
+    ),
     raw_scores = list(kge = kge_score, r2 = r2_score),
     anom_only_scores = list(kge = anom_only_kge, r2 = anom_only_r2),
     synthetic_scores = list(kge = synthetic_kge, r2 = synthetic_r2),
