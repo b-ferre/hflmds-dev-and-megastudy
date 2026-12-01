@@ -795,6 +795,18 @@ optimize_hyperparameters <- function(m, max_lag, ars,
       valid_r2s <- fold_r2s[is.finite(fold_r2s)]
       k_valid <- length(valid_r2s)
 
+      ## if over 20% of splits failed, do not report erroneously
+      ## high mean/erroneously low se; just return NA_real_
+      if (k_valid < floor(0.80 * length(train_val_splits))) {
+        warning("score_q encountered split where >= 20% of fits failed\n")
+        return(
+          list(
+            r2 = NA_real_,
+            se = NA_real_
+          )
+        )
+      }
+
       ## calculate the mean validation r2 across all successful fits
       mean_r2 <- if (k_valid > 0) mean(valid_r2s) else NA_real_
 
@@ -1264,6 +1276,19 @@ optimize_dvec <- function(
       valid_n_params <- fold_n_params[is.finite(fold_r2s)]
       k_valid <- length(valid_r2s)
 
+      ## if over 20% of splits failed, do not report erroneously
+      ## high mean/erroneously low se; just return NA_real_
+      if (k_valid < floor(0.80 * length(train_val_splits))) {
+        warning("score_q encountered split where >= 20% of fits failed\n")
+        return(
+          list(
+            np = NA_real_,
+            r2 = NA_real_,
+            se = NA_real_
+          )
+        )
+      }
+
       ## calculate the mean number of parameters across all fits
       mean_n_params <- if (k_valid > 0) mean(valid_n_params) else NA_real_
 
@@ -1293,7 +1318,7 @@ optimize_dvec <- function(
   get_elbow_index <- function(p, e, smooth_e) {
     df <- data.frame(orig_idx = seq_along(p), x = p, y = e)
     df <- df[is.finite(df$x) & is.finite(df$y), , drop = FALSE]
-    df <- df[order(df$x, df$y), ]
+    df <- df[order(df$x, df$y, decreasing = TRUE), ]
     df <- df[!duplicated(df$x), , drop = FALSE]
 
     ## check that we still have enough data to do an elbow check. if not just
@@ -1309,10 +1334,10 @@ optimize_dvec <- function(
     if (smooth_e) {
       df$y_smooth <- tryCatch(expr = {
         predict(
-          loess(y ~ x, data = df, span = 0.05, degree = 1)                                                                                      ## nolint
+          loess(y ~ x, data = df, span = max(0.15, 15 / (nrow(df))), degree = 1)                                                                                      ## nolint
         )
       }, error = function(e) {
-        cat("error during LOESS smoothing in optimize_dvec. defaulting to the use of the unsmoothed curve.")                                    ## nolint
+        cat("error during LOESS smoothing in optimize_dvec. defaulting to the use of the unsmoothed curve.\n")                                    ## nolint
         df$y
       })
     } else {
@@ -1367,6 +1392,15 @@ optimize_dvec <- function(
         smooth = attr(best_q_index, "smooth")
       )
     } else if (q_sel_method == "standard_err") {
+      ## check validity of inputs for this method
+      if (is.null(datasplit) || k_folds_for_cv < 2) {
+        stop(paste0(
+          "error: standard error selection method requires at least",
+          " 2 taining/validation splits. given datasplit :", datasplit,
+          " ; k_folds_for_cv : ", k_folds_for_cv, "\n"
+        ))
+      }
+
       ## we use a standard error that assumes independent folds; warn user if
       ##  this is not true as this may make our selection rule overly flexible
       if (!is.null(datasplit) && k_folds_for_cv * datasplit[2] > 1 + 1e-8) {
@@ -1429,6 +1463,11 @@ optimize_dvec <- function(
 
   ######################### FIRST ROUND OF SEARCH #############################
 
+  ## FIXME: update the bottom of this q range so that I don't run ~25% of my checks on identical models
+  ## (esp. with gp_norm_method = 2, there are a lot of gp norms equal to exactly 0, which means
+  ## that the models with anywhere from q = 0 to q = 0.3 will be identical as the quantile will
+  ## be 0)
+
   ## run first round of q search in parallel
   round_1_qs <- seq(from = q_range[1], to = q_range[2], length.out = nq1)
   round_1_scores <- parallel_lapply(seq_along(round_1_qs), function(i) {
@@ -1480,26 +1519,26 @@ optimize_dvec <- function(
     round_2_ses <- vapply(round_2_scores, function(x) x[["se"]], numeric(1))
     round_2_nps <- vapply(round_2_scores, function(x) x[["np"]], numeric(1))
 
-    ## find the best q from round 2
-    sel_2 <- select_best_q(
-      qs = round_2_qs, np = round_2_nps,
-      ve = round_2_r2s, se = round_2_ses
-    )
-    best_q_2 <- sel_2$q
   } else {
-    round_2_scores <- NA
-    round_2_qs <- NA
-    best_q_2 <- NA
-    sel_2 <- NULL
+    round_2_nps <- c()
+    round_2_ses <- c()
+    round_2_nps <- c()
   }
+
+  ################ COMBINE SEARCH DATA AND FIND BEST Q ########################
+
+  ovr_r2s <- c(round_1_r2s, round_2_r2s)
+  ovr_ses <- c(round_1_ses, round_2_ses)
+  ovr_nps <- c(round_1_nps, round_2_nps)
+  ovr_qs <- c(round_1_qs, round_2_qs)
+
+  sel_2 <- select_best_q(
+    qs = ovr_qs, np = ovr_nps,
+    ve = ovr_r2s, se = ovr_ses
+  )
+  best_q_overall <- sel_2$q
 
   ##################### CALCULATE FINAL DELTA VECTOR ##########################
-
-  if (!is.na(best_q_2)) {
-    best_q_overall <- best_q_2
-  } else {
-    best_q_overall <- best_q_1
-  }
 
   full_beta <- perform_fit(
     m = m, max_lag = max_lag, ars = ars,
@@ -1876,77 +1915,6 @@ hflmds <- function(x, y, center = FALSE, verbose = TRUE,
     anom_only_r2 <- calculate_r2_metric(
       sim = anom_prediction, obs = anom_ground_truth
     )
-
-
-
-    # ## pad the test sets to be a length a multiple of m + 1
-    # pad_length_test <- (-length(x_test)) %% (m + 1)
-    # x_test_pad <- c(x_test, rep(NA, pad_length_test))
-    # y_test_pad <- c(y_test, rep(NA, pad_length_test))
-
-    # ## calculate the test set anomalies and seasonal signals
-    # ## NOTE: the first day of the seasonal signal is the first day of the
-    # ## test series
-    # x_test_m <- matrix(x_test_pad, ncol = m + 1, byrow = TRUE)
-    # y_test_m <- matrix(y_test_pad, ncol = m + 1, byrow = TRUE)
-    # x_test_signal <- colMeans(x_test_m, na.rm = TRUE)
-    # y_test_signal <- colMeans(y_test_m, na.rm = TRUE)
-    # x_test_anomalies_actual <- as.numeric(t(sweep(x_test_m, 2, x_test_signal, "-")))[seq_along(x_test)]                                         ## nolint
-    # x_test_anomalies_actual <- as.numeric(t(sweep(x_test_m, 2, x_test_signal, "-")))[seq_along(x_test)]                                         ## nolint
-    # y_test_anomalies <- as.numeric(t(sweep(y_test_m, 2, y_test_signal, "-")))[seq_along(y_test)]                                                ## nolint
-
-    # ## calculate the training set y signal for synthetic score calculations
-    # pad_length_train <- (-length(x_train)) %% (m + 1)
-    # y_train_pad <- c(y_train, rep(NA, pad_length_train))
-    # y_train_m <- matrix(y_train_pad, ncol = m + 1, byrow = TRUE)
-    # y_train_signal <- colMeans(y_train_m, na.rm = TRUE)
-
-    # ## calculate the anomaly-only y_hat using ONLY the beta parameters
-    # ## note: we forcibly keep na rows here as we need full visibility for
-    # ## our later use of the anomalies for the creation of a synthetic raw
-    # ## y_hat. we simply remove non-finite pairs (y_hat[i], y_true[i]) before
-    # ## calculating any GOF measures
-    # anomaly_prediction <- calculate_yhat(
-    #   bvec = mod_i$pred_beta,
-    #   x = x_test_anomalies,
-    #   y = y_test_anomalies,
-    #   first_day_index = first_day_test,
-    #   m = m, max_lag = max_lag, ars = 0,
-    #   remove_na_rows = FALSE
-    # )
-    # y_hat_anomalies <- anomaly_prediction$y_hat
-    # y_true_anomalies <- anomaly_prediction$y_true
-
-    # ## create a synthetic y_hat by adding the seasonal mean (estimated from
-    # ## only the training streamflow data) back to the predicted anomalies
-    # synthetic_climatology <- y_train_signal[
-    #   (((seq_along(y_true_anomalies) + (max_lag - 1)) - 1) %% (m + 1)) + 1
-    # ]
-    # y_hat_synthetic <- synthetic_climatology + y_hat_anomalies
-
-    # ## trim y_test
-    # y_true_synthetic <- y_test[seq.int(max_lag, length(y_test))]
-
-    # ## remove any NA pairs from both sets (synthetic and raw) and ensure format
-    # ## is numeric
-    # keep_synthetic <- is.finite(y_true_synthetic) & is.finite(y_hat_synthetic)
-    # y_true_synthetic <- y_true_synthetic[keep_synthetic]
-    # y_hat_synthetic <- y_hat_synthetic[keep_synthetic]
-    # keep_anomalies <- is.finite(y_true_anomalies) & is.finite(y_hat_anomalies)
-    # y_true_anomalies <- y_true_anomalies[keep_anomalies]
-    # y_hat_anomalies <- y_hat_anomalies[keep_anomalies]
-
-
-
-    # ## calculate GOF measures
-    # anom_only_kge <- hydroGOF::KGE(
-    #   sim = as.numeric(y_hat_anomalies),
-    #   obs = as.numeric(y_true_anomalies)
-    # )
-    # anom_only_r2 <- calculate_r2_metric(
-    #   sim = y_hat_anomalies, obs = y_true_anomalies
-    # )
-
   } else {
     anom_only_kge <- NA_real_
     synthetic_kge <- NA_real_

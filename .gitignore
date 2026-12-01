@@ -7,8 +7,7 @@
 /deploy_to_cc/data/*
 !/deploy_to_cc/data/.gitkeep
 
-/results/*
-!/results/.gitkeep
+/results*
 
 /clustering/precomputed_*
 /clustering/map_data.rds
