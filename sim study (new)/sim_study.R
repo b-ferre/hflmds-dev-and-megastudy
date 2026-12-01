@@ -20,12 +20,12 @@
 ###############################################################################
 
 CFG <- list(
-  hflmds_file = "./hflmds.R",
+  hflmds_file = "../hflmds.R",
   rain_file   = "./sim_rainfall.rds",
   out_dir     = "./sim_results",
   m = 364, max_lag = 150,            # 365-day cycle, 150 lags (hflmds defaults)
   phi = c(0.5, 0.3),                 # TRUE AR(2) coefficients (stationary)
-  n_reps = 20,
+  n_reps = 5, ## FIXME: increase this
   base_seed = 20261130,
   ## arguments passed to hflmds(); EDIT THESE TO MATCH YOUR PRODUCTION SETTINGS.
   ## (x, y, center, m and max_lag are supplied by the script.)
