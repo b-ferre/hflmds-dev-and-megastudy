@@ -998,7 +998,7 @@ optimize_hyperparameters <- function(m, max_lag, ars,
       warning("maximal/minimal w_h selected; broaden search grid")
     }
     if (best_w_v == w_v_range[1] || best_w_v == w_v_range[2]) {
-      warning("maximal/minimal w_h selected; broaden search grid")
+      warning("maximal/minimal w_v selected; broaden search grid")
     }
 
     if (verbose) {

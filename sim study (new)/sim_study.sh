@@ -1,7 +1,7 @@
 #!/bin/bash
 #SBATCH  --array=1-1
 #SBATCH  --account=def-aliameli
-#SBATCH  --time=2:00:00
+#SBATCH  --time=4:00:00
 #SBATCH  --mem=64000M
 #SBATCH  --cpus-per-task=12
 #SBATCH  --job-name='hflmds_sim'

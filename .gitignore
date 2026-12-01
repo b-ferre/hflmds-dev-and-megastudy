@@ -12,7 +12,8 @@
 /clustering/precomputed_*
 /clustering/map_data.rds
 
-/small_batch_model_test_cc
+/small_batch_model_test_cc/results/
+/small_batch_model_test_cc/data/
 
 /*logs
 
