@@ -1,0 +1,2 @@
+"truth","scenario","label","centered","n_pairs","med_diff_rel_l2_B","new_wins_rel_l2_B","med_diff_mass_beyond_dvec","med_diff_n_params_hat","med_diff_false_mass_frac"
+"A",1,"baseline",FALSE,1,-0.0760759378241532,1,-0.365766722929646,7207,0

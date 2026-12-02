@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH  --array=1-1
+#SBATCH  --array=1-192
 #SBATCH  --account=def-aliameli
 #SBATCH  --time=4:00:00
 #SBATCH  --mem=64000M
