@@ -6,9 +6,10 @@
 ## when the true B(s, t) is known?
 ##
 ##   fit configurations (4):  {new, old} x {uncentered, centered}
-##   ground truths (2):       A = rain-fed two-reservoir catchment
+##   ground truths (3):       A = rain-fed two-reservoir catchment
 ##                            B = snow-influenced catchment with a delayed
 ##                                melt lobe (a deliberately hard tail)
+##                            C = short lag
 ##   scenarios (6):           see SCENARIOS below
 ##   replicates:              8 per (truth, scenario)
 ##
@@ -89,7 +90,7 @@ SCENARIOS <- data.frame(
 
 ## task table: center varies fastest so paired tasks are neighbours
 TASKS <- expand.grid(center = c(FALSE, TRUE), rep = seq_len(CFG$n_reps),
-                     scenario = SCENARIOS$id, truth = c("A", "B"),
+                     scenario = SCENARIOS$id, truth = c("C"),   ## FIXME: this is where we decide which ground truths are tested
                      stringsAsFactors = FALSE)
 TASKS <- TASKS[, c("truth", "scenario", "rep", "center")]
 
@@ -109,8 +110,13 @@ TASKS <- TASKS[, c("truth", "scenario", "rep", "center")]
 ##    lobe is a SECOND MODE in the tail: it is the case where a "first dip
 ##    below q" rule (grp_norm_method 2) and a cumulative-tail rule
 ##    (grp_norm_method 1) can disagree. Support 77-113 lags.
-make_truth <- function(kind = c("A", "B"), m = CFG$m, max_lag = CFG$max_lag,
+make_truth <- function(kind = c("A", "B", "C"), m = CFG$m, max_lag = CFG$max_lag,
                        taper = 8, mass_cut = 0.985) {
+
+  if (kind == "C") {
+    return(make_truth_flashy())
+  }
+
   kind <- match.arg(kind)
   n_days <- m + 1L
   days <- seq_len(n_days)
@@ -161,6 +167,41 @@ make_truth <- function(kind = c("A", "B"), m = CFG$m, max_lag = CFG$max_lag,
             all(dtrue >= 20L), all(dtrue < max_lag))
   list(kind = kind, label = label, B = B, dtrue = dtrue,
        runoff_coef = runoff_coef)
+}
+
+make_truth_flashy <- function(m = CFG$m, max_lag = CFG$max_lag, taper = 2,
+                              mass_cut = 0.985, d_min = 3L) {
+  n_days <- m + 1L
+  days <- seq_len(n_days)
+  s <- 0:(max_lag - 1L)
+  w_taper <- 0.5 * (1 + cos(pi * seq_len(taper) / (taper + 1)))  # decreasing
+
+  wet <- (1 + cos(2 * pi * (days - 15) / n_days)) / 2
+  runoff_coef <- 0.08 + 0.42 * wet
+  slow_frac   <- 0.25 - 0.13 * wet      # 0.25 dry -> 0.12 wet
+  slow_scale  <- 2.0  - 1.0  * wet      # dry recession slower
+  kfun <- function(t) {
+    f <- dgamma(s + 0.5, shape = 1.5, scale = 0.7)
+    g <- dgamma(s + 0.5, shape = 2,   scale = slow_scale[t])
+    (1 - slow_frac[t]) * f / sum(f) + slow_frac[t] * g / sum(g)
+  }
+
+  B <- matrix(0, max_lag, n_days)
+  dtrue <- integer(n_days)
+  for (t in days) {
+    k <- kfun(t)
+    d <- which(cumsum(k) >= mass_cut)[1]
+    d <- min(max(d, d_min), max_lag - taper - 1L)
+    v <- k[seq_len(d)]
+    idx <- (d - taper + 1L):d
+    v[idx] <- v[idx] * w_taper
+    B[seq_len(d), t] <- runoff_coef[t] * v / sum(v)
+    dtrue[t] <- d
+  }
+  stopifnot(all(B >= 0), isTRUE(all.equal(colSums(B), runoff_coef)),
+            all(dtrue >= d_min), all(dtrue <= 30L))
+  list(kind = "C", label = "C: flashy catchment (quickflow, support 5-10 lags)",
+       B = B, dtrue = dtrue, runoff_coef = runoff_coef)
 }
 
 ###############################################################################
@@ -357,7 +398,7 @@ run_task <- function(truth_id, scenario_id, rep_id, center, rain, truths) {
   truth <- truths[[truth_id]]
 
   ## data seed is independent of `center`: paired datasets
-  seed <- CFG$base_seed + 100000L * match(truth_id, c("A", "B")) +
+  seed <- CFG$base_seed + 100000L * match(truth_id, c("A", "B", "C")) +
     1000L * scenario_id + rep_id
   set.seed(seed)
   dat <- simulate_dataset(scn, rain, truth)
@@ -413,7 +454,7 @@ run_task <- function(truth_id, scenario_id, rep_id, center, rain, truths) {
 ###############################################################################
 
 read_sim_results <- function(out_dir = CFG$out_dir) {
-  files <- list.files(out_dir, "^sim_[AB]_s[0-9]+_r[0-9]+_(unc|cen)\\.rds$",
+  files <- list.files(out_dir, "^sim_[ABC]_s[0-9]+_r[0-9]+_(unc|cen)\\.rds$",
                       full.names = TRUE)
   if (length(files) == 0L) stop("no result files in ", out_dir)
   lapply(files, readRDS)
@@ -580,7 +621,7 @@ plot_truths <- function(file = "sim_truth_betas.pdf") {
   on.exit(grDevices::dev.off(), add = TRUE)
   cols <- c("#1F6FD1", "#E8710A", "#12A58A")
   slice_days <- c(15, 105, 196)
-  for (kind in c("A", "B")) {
+  for (kind in c("A", "B", "C")) {
     tr <- make_truth(kind)
     lag_show <- min(CFG$max_lag, max(tr$dtrue) + 15L)
     op <- par(mfrow = c(1, 4), mar = c(4, 4, 3, 1), oma = c(0, 0, 2, 0))
@@ -738,7 +779,7 @@ main <- function() {
 
   source(CFG$hflmds_file)
   rain <- load_rain()
-  truths <- list(A = make_truth("A"), B = make_truth("B"))
+  truths <- list(A = make_truth("A"), B = make_truth("B"), C = make_truth("C"))
   for (k in names(truths)) {
     cat(sprintf("truth %s: runoff coefficient %.2f-%.2f, true dvec %d-%d lags\n",
                 k, min(truths[[k]]$runoff_coef), max(truths[[k]]$runoff_coef),
